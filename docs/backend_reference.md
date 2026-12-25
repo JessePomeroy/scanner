@@ -12,6 +12,7 @@ This is the flow the README describes; the page at `/` is a client of it.
 | Request | Purpose |
 | --- | --- |
 | `POST /scans?run_reconstruction=true&object_preset=preview` | Upload an Object scan. `detail` is the slower preset. Add `export_style=retro` and optionally `retro_triangles=500\|1000\|2000` for a low-poly copy. |
+| `GET /scans/summary?limit=50` | The short list the web page polls: id, status, stage, photo count and creation time. Send back its `ETag` in `If-None-Match` to get an empty `304` while nothing changed. |
 | `GET /scans/{id}` | Job record. A job that needs its box is `processing` at stage `awaiting_box`. |
 | `GET /scans/{id}/photos` | Frame ids and sizes of the capture photos. |
 | `GET /scans/{id}/photos/{frame_id}?max_size=1280` | A reduced JPEG of one photo for drawing the box. |
