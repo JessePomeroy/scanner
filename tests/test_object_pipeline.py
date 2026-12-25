@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"backend"))
 from app.jobs import JobStore
 from app.mask_generator import generate_mask_proposals
-from app.object_pipeline import OBJECT_PRESETS, reconstruct_object
+from app.object_pipeline import MAPPING_ENVIRONMENT, OBJECT_PRESETS, reconstruct_object
 from app.openmvs_runner import OpenMVSConfig, build_openmvs_commands
 from app.sam2_generator import Sam2Runtime
 from app.scan_metadata import load_scan_metadata
@@ -102,7 +103,10 @@ class ObjectPipelineInputTests(unittest.TestCase):
         with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
             generation = generate_mask_proposals(self.root, frames)
 
+        environments = {}
+
         def native_command(command, **kwargs):
+            environments[command[1] if command[0] == "colmap" else command[0]] = kwargs["env"]
             if command[0] == "DensifyPointCloud":
                 (self.root/"dense/scene_dense.ply").write_text(
                     "ply\nformat ascii 1.0\nelement vertex 300000\nend_header\n"
@@ -130,6 +134,13 @@ class ObjectPipelineInputTests(unittest.TestCase):
         self.assertTrue(steps["density_budget"]["warning"])
         self.assertEqual(steps["automatic_object"]["state"],"succeeded")
         self.assertEqual(steps["automatic_object"]["commands"][-1]["phase"],"TextureMesh")
+        # Only the mapper is told to keep its math libraries to one thread, and the report says so.
+        mapping = environments.pop("mapping")
+        self.assertEqual({**os.environ, **MAPPING_ENVIRONMENT}, mapping)
+        self.assertTrue(all(environment is None for environment in environments.values()), environments.keys())
+        recorded = {command["phase"]: command.get("environment") for command in steps["automatic_object"]["commands"]}
+        self.assertEqual(recorded.pop("mapping"), MAPPING_ENVIRONMENT)
+        self.assertFalse(any(recorded.values()), recorded)
         self.assertIn("textured_mesh",outputs)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -50,6 +51,11 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
     "detail": ObjectPreset(3200, 1920, 1_000_000, 3_000_000, 2700),
 }
 
+
+# The mapper splits its own work over four threads. Left alone, the math libraries
+# under it also start one thread per CPU core for thousands of tiny matrices, which
+# is slower than one thread and gives the same camera positions.
+MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
 
 # Plain-language progress shown to the person waiting. Native phases map onto
 # these steps so the count stays fixed whatever the capture's photo sizes are.
@@ -135,20 +141,24 @@ def reconstruct_object(
         "camera_alignment":"scene_geometry", "memory_limit":"configured by service, not this Python function",
     }
 
-    def execute(phase: str, command: list[str], cwd: Path = root) -> None:
+    def execute(phase: str, command: list[str], cwd: Path = root,
+                environment: dict[str, str] | None = None) -> None:
         remaining = deadline-perf_counter()
         if remaining <= 0:
             raise TimeoutError("Object reconstruction exceeded its time limit")
         step = _PHASE_STEPS.get("features" if phase.startswith("features-") else Path(phase).name)
         notify(step_message(step) if step is not None else f"Object reconstruction: {phase}.")
         record: dict[str, object] = {"phase":phase, "argv":command, "state":"running"}
+        if environment:
+            record["environment"] = environment
         commands.append(record)
         package.record_processing_step("automatic_object", {"settings":settings, "commands":commands})
         phase_started = perf_counter()
         with (logs / f"{len(commands):02d}-{phase}.log").open("x") as log:
             try:
                 result = subprocess.run(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                                        timeout=remaining, **native_kwargs())
+                                        timeout=remaining, **native_kwargs(),
+                                        env={**os.environ, **environment} if environment else None)
             except subprocess.TimeoutExpired as error:
                 record.update(state="timed_out", elapsed_seconds=perf_counter()-phase_started)
                 package.record_processing_step("automatic_object", {"settings":settings, "commands":commands})
@@ -177,7 +187,8 @@ def reconstruct_object(
     restore_colmap_photo_pixels(root, groups)
     record_colmap_intake(root, groups, colmap)
     execute("matching", sparse[-2] + ["--FeatureMatching.num_threads","4"])
-    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0"])
+    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0"],
+            environment=MAPPING_ENVIRONMENT)
     intake = record_colmap_intake(root, groups, colmap, include_registration=True)
     if intake["registered_image_count"] < max(3, math.ceil(report.image_count*.8)):
         raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
