@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import math
 from pathlib import Path
+import shutil
 import subprocess
+import sys
+import tempfile
 from time import perf_counter
 from typing import Callable, Literal
 
@@ -63,6 +66,7 @@ OBJECT_STEPS = (
 )
 _PHASE_STEPS = {
     "features": 2, "matching": 3, "mapping": 4, "undistortion": 5, "mask-camera-export": 5,
+    "undistortion-cameras": 5, "undistortion-colmap": 5,
     "InterfaceCOLMAP": 5, "DensifyPointCloud": 6, "ReconstructMesh": 7, "RefineMesh": 7,
     "TextureMesh": 8,
 }
@@ -167,8 +171,22 @@ def reconstruct_object(
     intake = record_colmap_intake(root, groups, colmap, include_registration=True)
     if intake["registered_image_count"] < max(3, math.ceil(report.image_count*.8)):
         raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
-    execute("undistortion", build_colmap_dense_commands(root,colmap)[0] +
-            ["--max_image_size",str(preset.prepared_image_max_size), "--num_threads","4"])
+    undistort = build_colmap_dense_commands(root,colmap)[0] + [
+        "--max_image_size",str(preset.prepared_image_max_size), "--num_threads","4"]
+    try:
+        # Given an empty photo folder, COLMAP logs every photo as unreadable but still
+        # writes the same cameras; the much faster photo step then fills in the images.
+        with tempfile.TemporaryDirectory(dir=root, prefix=".no-photos.") as no_photos:
+            cameras = list(undistort)
+            cameras[cameras.index("--image_path")+1] = no_photos
+            execute("undistortion-cameras", cameras)
+        execute("undistortion", [sys.executable,"-m","app.photo_undistorter",str(root/"images"),
+                str(root/"sparse/0"),str(root/"dense"),"4"], cwd=Path(__file__).resolve().parents[1])
+    except RuntimeError:
+        # Start over with COLMAP alone, which handles more cameras and damaged photos.
+        shutil.rmtree(root/"dense")
+        prepare_colmap_output_directories(root)
+        execute("undistortion-colmap", undistort)
 
     def export_cameras(source: Path, destination: Path) -> None:
         execute("mask-camera-export", [colmap.executable,"model_converter","--input_path",str(source),
