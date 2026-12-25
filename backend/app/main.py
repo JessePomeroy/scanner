@@ -23,7 +23,6 @@ from app.artifacts import (
     ArtifactUnavailableError,
     UnsafeArtifactPathError,
     bundle_textured_mesh,
-    list_downloadable_artifacts,
     open_downloadable_artifact,
     rebase_output_paths,
     select_byte_range,
@@ -62,6 +61,12 @@ from app.openmvs_runner import (
     openmvs_mesh_input_cloud_path,
     run_openmvs_pipeline,
     validate_openmvs_config_masks,
+)
+from app.point_cloud_preview import (
+    OPENMVS_CLOUDS,
+    ensure_preview,
+    list_artifacts_with_previews,
+    outputs_with_previews,
 )
 from app.reconstruction_region import (
     ReconstructionRegion,
@@ -673,9 +678,11 @@ def delete_scan(scan_id: str) -> dict[str, str]:
 def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
     record = get_scan_status(scan_id)
     try:
-        artifacts = list_downloadable_artifacts(
+        artifacts = list_artifacts_with_previews(
             record.outputs,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
+            # Scans finished before previews existed get theirs on first listing.
+            create=record.status == "complete",
         )
     except ArtifactUnavailableError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -698,7 +705,7 @@ def download_scan_file(scan_id: str, relative_path: str, request: Request) -> St
     record = get_scan_status(scan_id)
     try:
         opened = open_downloadable_artifact(
-            record.outputs,
+            outputs_with_previews(record.outputs),
             relative_path,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
         )
@@ -1549,6 +1556,9 @@ def publish_delivery_outputs(scan_root: Path, outputs: dict[str, str]) -> None:
         path = scan_root / relative
         if path.is_file() and not path.is_symlink():
             outputs[name] = str(path)
+    for name in OPENMVS_CLOUDS:
+        if name in outputs:
+            ensure_preview(Path(outputs[name]))
 
 
 def _active_scan_root(scan_id: str) -> Path:
