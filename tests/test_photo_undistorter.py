@@ -121,7 +121,7 @@ class PipelineUndistortionTests(unittest.TestCase):
             "generate_mask_proposals": {"return_value": SimpleNamespace(
                 generator="fake", source_revision="r", frames=[], report_path="r", review_masks=[])},
             "accept_automatic_masks": {"return_value": {"state": "accepted"}},
-            "prepare_colmap_sparse_execution": {"return_value": ([["colmap", "matching"], ["colmap", "mapping"]], [])},
+            "prepare_colmap_sparse_execution": {"return_value": ([["colmap", "matching"], ["colmap", "mapping"]], {})},
             "record_colmap_intake": {"return_value": {"registered_image_count": 100}},
             "convert_capture_mask_set": {"side_effect": Prepared},
         }
