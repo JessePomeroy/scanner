@@ -91,6 +91,7 @@ class ObjectPipelineInputTests(unittest.TestCase):
         patches = {
             "generate_mask_proposals": {"return_value":generation},
             "prepare_colmap_sparse_execution": {"return_value":([["colmap","matching"],["colmap","mapping"]],[])},
+            "restore_colmap_photo_pixels": {},
             "record_colmap_intake": {"return_value":{"registered_image_count":len(frames)}},
             "convert_capture_mask_set": {"return_value":SimpleNamespace(as_dict=lambda: {"mask_count":len(frames)})},
             "validate_openmvs_config_masks": {},
