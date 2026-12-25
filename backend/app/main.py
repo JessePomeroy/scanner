@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import os
 import shutil
@@ -14,7 +16,7 @@ from urllib.parse import quote
 import uuid
 from time import monotonic, perf_counter, sleep
 
-from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -168,6 +170,34 @@ def health_check() -> dict[str, str]:
 def list_scan_jobs(limit: int = Query(50, ge=1, le=200)) -> list[JobRecord]:
     """Return recent scan jobs, newest first."""
     return jobs.list(limit=limit)
+
+
+# Only what the web page's list draws. Leaving out `updated_at` and `message`
+# keeps the answer identical while a job merely reports progress.
+SUMMARY_FIELDS = ("scan_id", "status", "stage", "image_count", "created_at")
+
+
+# Declared before /scans/{scan_id}, which would otherwise take this path.
+@app.get("/scans/summary")
+def list_scan_summaries(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Return the slim list the web page polls, or 304 when it has not changed.
+
+    The tag is a hash of the answer itself, built from the job records on every
+    request, so it cannot outlive a change and survives a backend restart.
+    """
+    body = json.dumps(
+        [{name: getattr(job, name) for name in SUMMARY_FIELDS} for job in jobs.list(limit=limit)],
+        separators=(",", ":"),
+    ).encode()
+    tag = f'"{sha256(body).hexdigest()[:32]}"'
+    headers = {"ETag": tag, "Cache-Control": "private, no-cache"}
+    # The header may list several tags or carry a W/ prefix added by a proxy.
+    if tag in (if_none_match or ""):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @app.post("/scans", response_model=JobRecord)
