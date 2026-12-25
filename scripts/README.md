@@ -10,6 +10,9 @@ Used by the running service:
 - `notify_reconstruction_jobs.py`: desktop notification when a job finishes,
   with Open in Blender and Show folder for a finished model.
 - `install_sam2_model.py`: download and verify the pinned SAM2 checkpoint.
+- `build_reconstruction_tools.sh`: build the pinned COLMAP and OpenMVS, with the
+  patches in `toolchain/`, against the libraries installed now. Run it when a
+  system upgrade stops them from starting. The previous build is kept.
 - `blender/prepare_scan_asset.py`, `blender/model_preview.py`,
   `blender/retro_asset.py`: the Blender side of model delivery and Retro
   export. The backend runs them; they can also be run by hand.

@@ -1,0 +1,57 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6d8a46e..2f85ec9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -235,7 +235,7 @@ if(OpenMVS_USE_PYTHON)
+ 	endif()
+ endif()
+ 
+-FIND_PACKAGE(Boost REQUIRED COMPONENTS iostreams program_options system serialization OPTIONAL_COMPONENTS ${Boost_EXTRA_COMPONENTS})
++FIND_PACKAGE(Boost REQUIRED COMPONENTS iostreams program_options serialization OPTIONAL_COMPONENTS ${Boost_EXTRA_COMPONENTS})
+ if(Boost_FOUND)
+ 	ADD_DEFINITIONS(${Boost_DEFINITIONS})
+ 	LIST(APPEND OpenMVS_EXTRA_LIBS ${Boost_LIBRARIES})
+diff --git a/libs/Common/Types.inl b/libs/Common/Types.inl
+index 765db20..ff84219 100644
+--- a/libs/Common/Types.inl
++++ b/libs/Common/Types.inl
+@@ -112,6 +112,7 @@ INT_TYPE cvRANSACUpdateNumIters(REAL_TYPE p, REAL_TYPE ep, INT_TYPE modelPoints,
+ namespace cv {
+ 
+ #if CV_MAJOR_VERSION > 2
++#if CV_MAJOR_VERSION < 5
+ template<> class DataType<unsigned>
+ {
+ public:
+@@ -126,6 +127,7 @@ public:
+ 		type         = CV_MAKETYPE(depth, channels)
+ 	};
+ };
++#endif
+ #else
+ #if CV_MINOR_VERSION < 4
+ template<typename _Tp, typename _AccTp> static inline
+@@ -1558,7 +1560,9 @@ DEFINE_CVDATADEPTH(SEACAVE::cuint32_t)
+ // define specialized cv:DataType<>
+ DEFINE_CVDATATYPE(SEACAVE::hfloat)
+ DEFINE_CVDATATYPE(SEACAVE::cuint32_t)
++#if CV_MAJOR_VERSION < 5
+ DEFINE_GENERIC_CVDATATYPE(uint64_t,double)
++#endif
+ /*----------------------------------------------------------------*/
+ DEFINE_CVDATATYPE(SEACAVE::Point2i)
+ DEFINE_CVDATATYPE(SEACAVE::Point2hf)
+diff --git a/libs/MVS/Mesh.cpp b/libs/MVS/Mesh.cpp
+index 5b78fdd..95ea025 100644
+--- a/libs/MVS/Mesh.cpp
++++ b/libs/MVS/Mesh.cpp
+@@ -31,6 +31,9 @@
+ 
+ #include "Common.h"
+ #include "Mesh.h"
++#if CV_MAJOR_VERSION >= 5
++#include <opencv2/geometry/2d.hpp>
++#endif
+ // VCG: mesh reconstruction post-processing
+ #define _SILENCE_STDEXT_HASH_DEPRECATION_WARNINGS
+ #include <vcg/complex/complex.h>

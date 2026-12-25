@@ -1,0 +1,161 @@
+diff --git a/libs/MVS/SceneTexture.cpp b/libs/MVS/SceneTexture.cpp
+index ac0a483..66f31d2 100644
+--- a/libs/MVS/SceneTexture.cpp
++++ b/libs/MVS/SceneTexture.cpp
+@@ -1117,7 +1117,7 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
+ 
+ 				// assign the optimal view (label) to each face
+ 				// (label 0 is reserved as undefined)
+-				inference.Optimize();
++				inference.OptimizePotts(LBPMaxEnergy);
+ 
+ 				// extract resulting labeling
+ 				LabelArr virtualLabels(virtualFaces.size());
+@@ -1214,7 +1214,7 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
+ 
+ 				// assign the optimal view (label) to each face
+ 				// (label 0 is reserved as undefined)
+-				inference.Optimize();
++				inference.OptimizePotts(LBPMaxEnergy);
+ 
+ 				// extract resulting labeling
+ 				labels.Memset(0xFF);
+diff --git a/libs/Math/LBP.h b/libs/Math/LBP.h
+index 884bc0e..aec4076 100644
+--- a/libs/Math/LBP.h
++++ b/libs/Math/LBP.h
+@@ -227,6 +227,134 @@ public:
+ 		return energy;
+ 	}
+ 
++	// Same inference as Optimize(), for the Potts model only: the smoothness cost is 0 when
++	// both labels are equal and not 0 (undefined), and maxCost otherwise.
++	// A message then needs one pass over the labels instead of one per pair of labels, and
++	// messages live in contiguous arrays. Terms are added in the same order as in Optimize(),
++	// so both give the same labels. The messages can not be reused by a later Optimize().
++	EnergyType OptimizePotts(EnergyType maxCost) {
++		TD_TIMER_STARTD();
++		const int_t numNodes((int_t)nodes.size()), numEdges((int_t)edges.size());
++		// flatten the graph
++		std::vector<size_t> nodeBegin(numNodes+1), inBegin(numNodes+1), msgBegin(numEdges+1);
++		size_t numCosts(0), numIn(0), numMsgs(0);
++		for (int_t n = 0; n < numNodes; ++n) {
++			nodeBegin[n] = numCosts; numCosts += nodes[n].labels.size();
++			inBegin[n] = numIn; numIn += nodes[n].incomingEdges.size();
++		}
++		nodeBegin[numNodes] = numCosts; inBegin[numNodes] = numIn;
++		for (int_t e = 0; e < numEdges; ++e) {
++			msgBegin[e] = numMsgs; numMsgs += nodes[edges[e].nodeID2].labels.size();
++			std::vector<EnergyType>().swap(edges[e].newMsgs);
++			std::vector<EnergyType>().swap(edges[e].oldMsgs);
++		}
++		msgBegin[numEdges] = numMsgs;
++		std::vector<LabelID> labels; labels.reserve(numCosts);
++		std::vector<EnergyType> costs; costs.reserve(numCosts);
++		std::vector<EdgeID> incoming; incoming.reserve(numIn);
++		LabelID maxLabel(0);
++		for (const Node& node: nodes) {
++			labels.insert(labels.end(), node.labels.begin(), node.labels.end());
++			costs.insert(costs.end(), node.dataCosts.begin(), node.dataCosts.end());
++			incoming.insert(incoming.end(), node.incomingEdges.begin(), node.incomingEdges.end());
++			for (LabelID label: node.labels)
++				maxLabel = std::max(maxLabel, label);
++		}
++		std::vector<EnergyType> oldMsgs(numMsgs, EnergyType(0)), newMsgs(numMsgs);
++		// iterate till convergence, same stop conditions as Optimize()
++		EnergyType energy(ComputeEnergy()), diff(energy);
++		unsigned i(0), nIncreases(0), nTotalIncreases(0);
++		while (true) {
++			const EnergyType last_energy(energy);
++			#ifdef LBP_USE_OPENMP
++			#pragma omp parallel
++			#endif
++			{
++			std::vector<EnergyType> equal, differ; // energy of each label of the source node
++			std::vector<int> position(maxLabel+1, -1); // of each label in the source node
++			#ifdef LBP_USE_OPENMP
++			#pragma omp for
++			#endif
++			for (int_t e = 0; e < numEdges; ++e) {
++				const NodeID n1(edges[e].nodeID1), n2(edges[e].nodeID2);
++				const size_t numLabels1(nodeBegin[n1+1]-nodeBegin[n1]);
++				const size_t numLabels2(nodeBegin[n2+1]-nodeBegin[n2]);
++				const LabelID* labels1 = labels.data()+nodeBegin[n1];
++				const LabelID* labels2 = labels.data()+nodeBegin[n2];
++				const EnergyType* costs1 = costs.data()+nodeBegin[n1];
++				equal.resize(numLabels1); differ.resize(numLabels1);
++				for (size_t k = 0; k < numLabels1; ++k) {
++					equal[k] = costs1[k];
++					differ[k] = costs1[k] + maxCost;
++				}
++				for (size_t idx = inBegin[n1]; idx < inBegin[n1+1]; ++idx) {
++					const EdgeID in(incoming[idx]);
++					if (edges[in].nodeID1 == n2)
++						continue;
++					const EnergyType* msgs = oldMsgs.data()+msgBegin[in];
++					for (size_t k = 0; k < numLabels1; ++k) {
++						equal[k] += msgs[k];
++						differ[k] += msgs[k];
++					}
++				}
++				EnergyType minDiffer(std::numeric_limits<EnergyType>::max());
++				for (size_t k = 0; k < numLabels1; ++k) {
++					minDiffer = std::min(minDiffer, differ[k]);
++					position[labels1[k]] = (int)k;
++				}
++				EnergyType* msgs = newMsgs.data()+msgBegin[e];
++				EnergyType minMsg(std::numeric_limits<EnergyType>::max());
++				for (size_t j = 0; j < numLabels2; ++j) {
++					const int k(labels2[j] == 0 ? -1 : position[labels2[j]]);
++					msgs[j] = k < 0 ? minDiffer : std::min(minDiffer, equal[k]);
++					minMsg = std::min(minMsg, msgs[j]);
++				}
++				for (size_t j = 0; j < numLabels2; ++j)
++					msgs[j] -= minMsg;
++				for (size_t k = 0; k < numLabels1; ++k)
++					position[labels1[k]] = -1;
++			}
++			#ifdef LBP_USE_OPENMP
++			#pragma omp for
++			#endif
++			for (int_t n = 0; n < numNodes; ++n) {
++				Node& node = nodes[n];
++				const size_t numLabels(node.labels.size());
++				equal.assign(node.dataCosts.begin(), node.dataCosts.end());
++				for (EdgeID in: node.incomingEdges) {
++					const EnergyType* msgs = newMsgs.data()+msgBegin[in];
++					for (size_t k = 0; k < numLabels; ++k)
++						equal[k] += msgs[k];
++				}
++				EnergyType minEnergy(std::numeric_limits<EnergyType>::max());
++				for (size_t k = 0; k < numLabels; ++k) {
++					if (minEnergy > equal[k]) {
++						minEnergy = equal[k];
++						node.label = node.labels[k];
++						node.dataCost = node.dataCosts[k];
++					}
++				}
++			}
++			}
++			oldMsgs.swap(newMsgs);
++			energy = ComputeEnergy();
++			diff = last_energy - energy;
++			if (++i > 100 || diff == EnergyType(0))
++				break;
++			if (diff < EnergyType(0)) {
++				++nTotalIncreases;
++				if (++nIncreases > 3)
++					break;
++			} else {
++				if (nTotalIncreases > 5)
++					break;
++				nIncreases = 0;
++			}
++		}
++		DEBUG_ULTIMATE("Inference %s in %u iterations: %g energy (%s)", diff == EnergyType(0) ? "converged" : "stopped", i, energy, TD_TIMER_GET_FMT().c_str());
++		return energy;
++	}
++
+ 	inline LabelID GetLabel(NodeID nodeID) const {
+ 		return nodes[nodeID].label;
+ 	}
