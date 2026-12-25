@@ -136,6 +136,23 @@ toolchains after the base CachyOS environment is known:
    combination; install Nerfstudio and gsplat there.
 4. Run a real PyTorch CUDA operation and the complete strict gate.
 
+`scripts/build_reconstruction_tools.sh` does steps 1 and 2 with the pinned
+revisions, flags and patches. It expects METIS 5.2.1, GKlib, nanoflann 1.9.0 and
+VCG 2025.07 under `~/ScannerToolchains`, as on the recovered workstation. Each
+build goes into its own dated folder; `--link` switches `~/.local/bin` to it.
+
+Run it again after a system upgrade replaces OpenCV, OpenImageIO or libjxl. Until
+then every command that used the old version stops with `error while loading
+shared libraries`, and each new model fails.
+
+The script applies two OpenMVS patches from `scripts/toolchain`:
+
+- `openmvs-2.4.0-opencv5.patch` lets 2.4.0 compile with OpenCV 5 and Boost 1.89
+  or newer.
+- `openmvs-2.4.0-fast-coloring.patch` speeds up how `TextureMesh` picks a photo
+  for each face. Results match the original up to the order in which threads add
+  numbers; with one thread they are the same files.
+
 Do not install neural packages into CachyOS's system Python, and do not
 unattendedly install changing AUR recipes. The current Arch CUDA package can be
 newer than the combinations tested by PyTorch/Nerfstudio, so the neural
