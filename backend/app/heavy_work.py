@@ -39,6 +39,10 @@ class HeavyWorkUnavailable(HeavyWorkBusy):
 _current: ContextVar[tuple[int, tuple[int, int, int | None]] | None] = ContextVar(
     'scanner_heavy_work_fd', default=None
 )
+# Notified when this process gives up an admission. Other processes cannot notify
+# it, and a surviving native child may still hold the lock, so waiters also poll.
+admission_freed = threading.Condition()
+_freed_count = 0
 P = ParamSpec('P')
 T = TypeVar('T')
 
@@ -113,7 +117,11 @@ class Reservation:
 
     def close(self) -> None:
         # close, never LOCK_UN: native children may still own this description.
+        global _freed_count
         self._close()
+        with admission_freed:
+            _freed_count += 1
+            admission_freed.notify_all()
 
     @contextmanager
     def activate(self) -> Iterator[None]:
@@ -131,6 +139,18 @@ class Reservation:
     def run(self, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         with self.activate():
             return function(*args, **kwargs)
+
+
+def freed_count() -> int:
+    """Read before asking for admission, then pass to wait_for_admission."""
+    with admission_freed:
+        return _freed_count
+
+
+def wait_for_admission(seen: int, timeout: float) -> None:
+    """Return after timeout, or at once if admission was given up since ``seen``."""
+    with admission_freed:
+        admission_freed.wait_for(lambda: _freed_count != seen, timeout)
 
 
 def reserve_heavy_work(label: str, *, excluding_unit: str | None = None) -> Reservation:

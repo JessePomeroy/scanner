@@ -296,7 +296,8 @@ public internet or an untrusted network.
 
 Updated API, reconstruction CLI, and desktop workers share one fail-fast heavy-job
 admission lock per OS user. One-box Object jobs wait for it and start by
-themselves. In the older review flow a busy initial reconstruction fails with a
+themselves, in the order their boxes were submitted, including after a backend
+restart. In the older review flow a busy initial reconstruction fails with a
 clear message, and a busy reviewed continuation stays at its checkpoint for
 manual retry. Native workers inherit the lock so a surviving
 child still excludes competing jobs if its Python supervisor exits. Existing
