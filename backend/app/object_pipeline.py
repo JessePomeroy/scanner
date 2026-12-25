@@ -56,6 +56,9 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
 # under it also start one thread per CPU core for thousands of tiny matrices, which
 # is slower than one thread and gives the same camera positions.
 MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+# Refine all cameras together each time the model doubles, not after every 10% of
+# growth (COLMAP's default of 1.1). They are always refined once more at the end.
+MAPPING_REFINE_GROWTH = 2.0
 
 # Plain-language progress shown to the person waiting. Native phases map onto
 # these steps so the count stays fixed whatever the capture's photo sizes are.
@@ -187,7 +190,9 @@ def reconstruct_object(
     restore_colmap_photo_pixels(root, groups)
     record_colmap_intake(root, groups, colmap)
     execute("matching", sparse[-2] + ["--FeatureMatching.num_threads","4"])
-    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0"],
+    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0",
+            "--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
+            "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
             environment=MAPPING_ENVIRONMENT)
     intake = record_colmap_intake(root, groups, colmap, include_registration=True)
     if intake["registered_image_count"] < max(3, math.ceil(report.image_count*.8)):
