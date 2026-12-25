@@ -14,7 +14,7 @@ from app.scan_metadata import (
     VideoMetadata,
     load_scan_metadata,
 )
-from app.mask_processor import MaskValidationError, validate_capture_mask_png
+from app.mask_processor import MaskValidationError, map_photos, validate_capture_mask_png
 from app.mask_authoring import (
     MaskAuthoringError,
     load_mask_authoring_plan,
@@ -312,8 +312,10 @@ def _validate_capture_masks(
         raise ScanValidationError(f"Capture mask association mismatch; missing={missing}, extra={extra}")
     frames_by_mask = {Path(frame.image).name + ".png": frame for frame in metadata.frames}
     try:
-        for mask in mask_files:
-            validate_capture_mask_png(mask, frames_by_mask[mask.name].resolution)
+        map_photos(
+            lambda mask: validate_capture_mask_png(mask, frames_by_mask[mask.name].resolution),
+            mask_files,
+        )
     except MaskValidationError as error:
         raise ScanValidationError(str(error)) from error
     return len(mask_files)
@@ -347,8 +349,10 @@ def _validate_proposed_masks(
         )
     frames_by_mask = {Path(frame.image).name + ".png": frame for frame in frames}
     try:
-        for mask in proposed_files:
-            validate_capture_mask_png(mask, frames_by_mask[mask.name].resolution)
+        map_photos(
+            lambda mask: validate_capture_mask_png(mask, frames_by_mask[mask.name].resolution),
+            proposed_files,
+        )
     except MaskValidationError as error:
         raise ScanValidationError(str(error)) from error
     if review_dir.exists() or review_dir.is_symlink():

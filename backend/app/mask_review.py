@@ -13,7 +13,7 @@ import tempfile
 from typing import Callable
 
 from app.mask_authoring import load_mask_authoring_plan
-from app.mask_processor import MaskValidationError, validate_capture_mask_png
+from app.mask_processor import MaskValidationError, map_photos, validate_capture_mask_png
 from app.scan_metadata import load_scan_metadata
 
 
@@ -195,12 +195,15 @@ def _promote_mask_proposals(
         if len(report_frames) != len(expected) or associations != expected_associations:
             raise MaskReviewError("Mask review frame associations are incomplete or stale")
 
-        staging = Path(tempfile.mkdtemp(dir=masks_root, prefix=".capture."))
+        staging = capture_staging = Path(tempfile.mkdtemp(dir=masks_root, prefix=".capture."))
+
+        def promote(source: Path) -> None:
+            copied = capture_staging / source.name
+            _copy_regular_no_follow(source, copied)
+            validate_capture_mask_png(copied, expected[source.name].resolution)
+
         try:
-            for source in actual_files:
-                copied = staging / source.name
-                _copy_regular_no_follow(source, copied)
-                validate_capture_mask_png(copied, expected[source.name].resolution)
+            map_photos(promote, actual_files)
         except (MaskValidationError, OSError) as error:
             raise MaskReviewError("Mask proposal set failed promotion validation") from error
 

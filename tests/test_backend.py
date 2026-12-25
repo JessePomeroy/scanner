@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,10 +45,12 @@ from app.job_recovery import reconcile_interrupted_jobs  # noqa: E402
 from app.jobs import JobStore, JobTransitionError  # noqa: E402
 from app.mask_processor import (  # noqa: E402
     MaskValidationError,
+    map_photos,
     stage_colmap_fusion_masks,
     stage_openmvs_texture_masks,
     validate_openmvs_masks,
 )
+from app import mask_undistorter  # noqa: E402
 from app.mask_undistorter import (  # noqa: E402
     ColmapCamera,
     MaskCameraAssociation,
@@ -2356,6 +2359,87 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
 
         self.assertEqual(result.mask_count, 1)
         self.assertTrue(np.array_equal(output, np.full((3, 3), 255, dtype=np.uint8)))
+
+    def test_convert_capture_mask_set_builds_one_pixel_map_per_camera_pair(self) -> None:
+        from PIL import Image
+
+        names = [f"frame_{index}.jpg" for index in range(6)]
+        cameras = {1: ("5 5 2 2 2 0.1", "3 3 2 2 1 1"), 2: ("6 4 2 3 2 0", "8 7 2 2 4 3")}
+        with tempfile.TemporaryDirectory() as tmp:
+            scan = Path(tmp).resolve() / "scan"
+            for folder in ("sparse/0", "dense/sparse", "dense/images", "masks/capture"):
+                (scan / folder).mkdir(parents=True)
+            generator = np.random.default_rng(1)
+            masks = {}
+            for index, name in enumerate(names):
+                shape = (5, 5) if index % 2 == 0 else (4, 6)
+                masks[name] = generator.integers(0, 256, shape, dtype=np.uint8)
+                Image.fromarray(masks[name]).save(scan / "masks/capture" / f"{name}.png")
+                size = (3, 3) if index % 2 == 0 else (8, 7)
+                (scan / "dense/images" / name).write_bytes(_png_header(*size, color_type=2))
+
+            def export_model(source: Path, output: Path) -> None:
+                side = 0 if source == scan / "sparse" / "0" else 1
+                model = ("SIMPLE_RADIAL", "PINHOLE")[side]
+                (output / "cameras.txt").write_text(
+                    "".join(f"{key} {model} {value[side]}\n" for key, value in cameras.items())
+                )
+                (output / "images.txt").write_text("".join(
+                    f"{index + 1} 1 0 0 0 0 0 0 {index % 2 + 1} {name}\n\n" for index, name in enumerate(names)
+                ))
+
+            with patch.object(
+                mask_undistorter, "build_pixel_map", wraps=mask_undistorter.build_pixel_map
+            ) as build:
+                convert_capture_mask_set(scan, model_exporter=export_model)
+            self.assertEqual(build.call_count, 2)
+
+            for index, name in enumerate(names):
+                source, target = (
+                    ColmapCamera(index % 2 + 1, model, int(width), int(height), tuple(map(float, params)))
+                    for model, (width, height, *params) in zip(
+                        ("SIMPLE_RADIAL", "PINHOLE"), (value.split() for value in cameras[index % 2 + 1])
+                    )
+                )
+                # Straight per-pixel projection, independent of the shared map.
+                focal, cx, cy, radial = source.params
+                fx, fy, tx, ty = target.params
+                expected = np.zeros((target.height, target.width), dtype=np.uint8)
+                for row, column in np.ndindex(expected.shape):
+                    x, y = (column - tx) / fx, (row - ty) / fy
+                    distortion = 1 + radial * (x * x + y * y)
+                    source_x = int(np.floor(focal * x * distortion + cx + 0.5))
+                    source_y = int(np.floor(focal * y * distortion + cy + 0.5))
+                    if 0 <= source_x < source.width and 0 <= source_y < source.height:
+                        expected[row, column] = 255 if masks[name][source_y, source_x] > 127 else 0
+                with Image.open(scan / "dense/masks" / f"frame_{index}.mask.png") as image:
+                    self.assertTrue(np.array_equal(np.asarray(image), expected), name)
+
+            shutil.rmtree(scan / "dense/masks")
+            for index in (2, 4):
+                (scan / "masks/capture" / f"{names[index]}.png").write_bytes(b"broken")
+            with self.assertRaisesRegex(MaskUndistortionError, "frame_2.jpg"):
+                convert_capture_mask_set(scan, model_exporter=export_model)
+            self.assertFalse((scan / "dense/masks").exists())
+            self.assertEqual(list((scan / "dense").glob(".masks.stage.*")), [])
+
+    def test_map_photos_reports_earliest_failure_and_cancels_the_rest(self) -> None:
+        started: list[int] = []
+
+        def work(index: int) -> int:
+            started.append(index)
+            if index == 1:
+                time.sleep(0.05)
+            if index in (1, 2):
+                raise ValueError(f"photo {index}")
+            time.sleep(0.01)
+            return index
+
+        with patch("app.mask_processor.photo_worker_count", return_value=3):
+            self.assertEqual(map_photos(lambda index: index * 2, range(20)), list(range(0, 40, 2)))
+            with self.assertRaisesRegex(ValueError, "photo 1"):
+                map_photos(work, range(2000))
+        self.assertLess(len(started), 1000)
 
     def test_safe_extract_zip_rejects_path_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
