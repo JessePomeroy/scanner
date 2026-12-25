@@ -322,6 +322,15 @@ byte count before it is moved into an app-owned temporary directory and offered
 to the iOS share sheet. Dismissing the sheet, navigating away, cancelling, or a
 later app launch removes the owned temporary copy.
 
+OpenMVS dense clouds store variable-length lists in every vertex, which the
+app's loader rejects. The backend therefore writes `dense/scene_dense_preview.ply`
+beside the full cloud, holding position and colour for at most 120,000 points,
+and the manifest offers it under the unchanged `openmvs_dense_point_cloud` name.
+The app previews and shares that smaller file. The full `dense/scene_dense.ply`
+is untouched, stays in the job's `outputs`, and can still be downloaded by its
+own path. Scans finished before this existed get their preview the first time
+their results are listed. If a preview cannot be made, the full cloud is listed.
+
 PLY manifest entries also show a `Preview` action. The same safe artifact client
 downloads and verifies the file before the preview loader opens it. The loader
 supports PLY 1.0 ASCII, binary little-endian, and binary big-endian scalar vertex
