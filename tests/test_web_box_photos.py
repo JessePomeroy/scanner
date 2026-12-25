@@ -36,6 +36,7 @@ globalThis.document = {
   getElementById: (id) => id === "view" ? viewNode : id === "home-link" ? home : null,
   createElement: (tag) => tag === "img" ? new Picture() : new Node(tag),
   createTextNode: (text) => ({nodeType: 3, text}),
+  addEventListener() {},
 };
 globalThis.Image = Picture;
 globalThis.window = {addEventListener() {}};
