@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
 import tempfile
-from threading import RLock
+from threading import Lock, RLock
+import time
 
 from app.schemas import JobRecord, JobStage, JobStatus
 
@@ -48,6 +50,9 @@ _ALLOWED_STAGE_TRANSITIONS: dict[JobStage, set[JobStage]] = {
     "exporting": {"exporting"},
     "finished": set(),
 }
+# File timestamps move in coarse ticks, so a file rewritten twice in one tick can
+# look unchanged. Records touched this recently are read again next time.
+_SETTLED_AFTER_NS = 1_000_000_000
 
 
 class JobTransitionError(ValueError):
@@ -69,6 +74,10 @@ class JobStore:
         self.jobs_dir = jobs_dir
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = RLock()
+        # Listing has its own lock so it never delays status reads or updates.
+        # Take it after _lock, never before.
+        self._list_lock = Lock()
+        self._listed: dict[str, tuple[tuple[int, ...], float, JobRecord]] = {}
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
 
     def create(self, scan_id: str) -> JobRecord:
@@ -166,10 +175,7 @@ class JobStore:
             if not path.exists():
                 raise KeyError(scan_id)
 
-            raw = path.read_text(encoding="utf-8")
-            if hasattr(JobRecord, "model_validate_json"):
-                return JobRecord.model_validate_json(raw)
-            return JobRecord.parse_raw(raw)
+            return _parse_record(path)
 
     def delete(self, scan_id: str) -> None:
         """Forget a job record. The caller owns removing the job's files."""
@@ -177,8 +183,7 @@ class JobStore:
             self._record_path(scan_id).unlink(missing_ok=True)
 
     def list(self, *, limit: int = 50) -> list[JobRecord]:
-        with self._lock:
-            return self._list_records(limit=limit)
+        return self._list_records(limit=limit)
 
     def list_active(self) -> list[JobRecord]:
         """Return every non-terminal job for startup reconciliation."""
@@ -190,18 +195,41 @@ class JobStore:
             ]
 
     def _list_records(self, *, limit: int | None) -> list[JobRecord]:
-        records: list[tuple[float, JobRecord]] = []
-        for path in self.jobs_dir.glob("*.json"):
+        with self._list_lock:
+            entries = self._refresh_listed()
+
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        return [_copy_record(record) for _, record in entries[:limit]]
+
+    def _refresh_listed(self) -> list[tuple[float, JobRecord]]:
+        """Read records whose files changed since the last listing; reuse the rest."""
+        listed: dict[str, tuple[tuple[int, ...], float, JobRecord]] = {}
+        entries: list[tuple[float, JobRecord]] = []
+        settled_before = time.time_ns() - _SETTLED_AFTER_NS
+        try:
+            with os.scandir(self.jobs_dir) as directory:
+                files = [file for file in directory if file.name.endswith(".json")]
+        except OSError:
+            files = []
+
+        for file in files:
             try:
-                record = self.read(path.stem)
-                order = _timestamp_order(record.updated_at, fallback=path.stat().st_mtime)
-                records.append((order, record))
+                # Stat before reading: a replacement in between is then noticed next time.
+                info = file.stat()
+                identity = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                known = self._listed.get(file.name)
+                if known is None or known[0] != identity:
+                    record = _parse_record(self._record_path(file.name.removesuffix(".json")))
+                    order = _timestamp_order(record.updated_at, fallback=info.st_mtime)
+                    known = (identity, order, record)
             except Exception:
                 continue
+            entries.append(known[1:])
+            if info.st_ctime_ns < settled_before:
+                listed[file.name] = known
 
-        records.sort(key=lambda item: item[0], reverse=True)
-        ordered = [record for _, record in records]
-        return ordered if limit is None else ordered[:limit]
+        self._listed = listed
+        return entries
 
     def _write(self, record: JobRecord) -> None:
         path = self._record_path(record.scan_id)
@@ -280,6 +308,20 @@ class JobStore:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("JobStore clock must return a timezone-aware datetime")
         return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_record(path: Path) -> JobRecord:
+    raw = path.read_text(encoding="utf-8")
+    if hasattr(JobRecord, "model_validate_json"):
+        return JobRecord.model_validate_json(raw)
+    return JobRecord.parse_raw(raw)
+
+
+def _copy_record(record: JobRecord) -> JobRecord:
+    """Copy a record so callers cannot change the cached one."""
+    duplicate = copy(record)
+    duplicate.outputs = dict(record.outputs)
+    return duplicate
 
 
 def _dump_model(record: JobRecord) -> dict:
