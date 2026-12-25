@@ -60,7 +60,7 @@ class WebAppTests(unittest.TestCase):
             return {}
 
         with patch.object(self.main, "reconstruct_object", side_effect=reconstructed):
-            background.tasks[0].func(*background.tasks[0].args)
+            background.tasks[0].func(*background.tasks[0].args).join(20)
         return self.jobs.read(scan_id)
 
     def test_page_is_served_and_calls_only_routes_the_backend_has(self):

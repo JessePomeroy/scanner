@@ -27,7 +27,7 @@ from app.object_pipeline import OBJECT_STEPS, reconstruct_object, step_message
 from app.sam2_generator import Sam2Runtime
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import validate_and_report_scan
-from heavy_work_fixture import isolated_heavy_work
+from heavy_work_fixture import finish_object_jobs, isolated_heavy_work
 import notify_reconstruction_jobs as notifier
 from test_sam2_generator import fake_worker, single_box_scan
 
@@ -369,6 +369,7 @@ class ObjectCompletionTests(unittest.TestCase):
             return outputs
         with patch.object(self.main, "reconstruct_object", side_effect=reconstructed):
             self.main.process_scan("job", self.archive, True, True, object_preset="preview", **options)
+            finish_object_jobs()
         return self.jobs.read("job")
 
     def test_missing_retro_copy_is_stated_when_one_was_asked_for(self):

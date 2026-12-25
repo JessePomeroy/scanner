@@ -10,7 +10,8 @@ import json
 from pathlib import Path
 import os
 import shutil
-from threading import Thread
+import signal
+from threading import Thread, current_thread, main_thread
 from typing import Annotated, BinaryIO, Iterator, Literal
 from urllib.parse import quote
 import uuid
@@ -119,6 +120,8 @@ from app.retro_style import RetroStyle, TRIANGLE_BUDGETS
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    job_line.closed = False
+    close_job_line_on_stop_signal()
     recover_uploads()
     queued = queued_object_jobs()
     reconcile_interrupted_jobs(
@@ -131,9 +134,12 @@ async def lifespan(_: FastAPI):
     # Everyone joins the line before anyone starts, so the order survives a restart.
     turns = {scan_id: join_job_line(scan_id) for scan_id in queued}
     for scan_id, options in queued.items():
-        Thread(target=run_object_job, args=(scan_id, options, turns[scan_id]),
-               name=f"object-job-{scan_id}", daemon=True).start()
+        start_object_job(scan_id, options, turns[scan_id])
     yield
+    job_line.closed = True
+    # Give the running job a moment to record how it ended or finish publishing.
+    if await run_in_threadpool(job_line.running.acquire, timeout=STOP_GRACE_SECONDS):
+        job_line.running.release()
 
 
 app = FastAPI(title="3D Scan Reconstruction Backend", lifespan=lifespan)
@@ -165,6 +171,8 @@ LIBRARY_DIR = (
 )
 ADMISSION_POLL_SECONDS = 5.0
 ADMISSION_WAIT_SECONDS = 12 * 60 * 60
+# Shorter than TimeoutStopSec in the service file, which ends in a forced kill.
+STOP_GRACE_SECONDS = 25.0
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -682,7 +690,7 @@ def start_object_from_box(
         raise HTTPException(
             status_code=500, detail="The box could not be applied to this scan."
         ) from error
-    background_tasks.add_task(run_object_job, scan_id, request.options)
+    background_tasks.add_task(start_object_job, scan_id, request.options)
     return claimed
 
 
@@ -1022,7 +1030,7 @@ def _stage_object_job(scan_id: str, prepared: PreparedUpload, options: ObjectBox
     except Exception as error:
         record_processing_failure(scan_id, prepared.processing_dir, error)
         return
-    run_object_job(scan_id, options)
+    start_object_job(scan_id, options)
 
 
 def queued_object_jobs() -> dict[str, ObjectBoxOptions]:
@@ -1052,6 +1060,34 @@ def join_job_line(scan_id: str) -> Turn:
     return turn
 
 
+def close_job_line_on_stop_signal() -> None:
+    """Stop the next job from starting as soon as the backend is told to stop.
+
+    The same signal ends the running job's native tools. The server only reaches
+    its own shutdown later, and by then the next job would have started and been lost.
+    """
+    if current_thread() is not main_thread():
+        return
+    for number in (signal.SIGINT, signal.SIGTERM):
+        server_handler = signal.getsignal(number)
+        if not callable(server_handler):
+            continue
+
+        def handler(number, frame, server_handler=server_handler):
+            job_line.closed = True
+            server_handler(number, frame)
+
+        signal.signal(number, handler)
+
+
+def start_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = None) -> Thread:
+    """Run the job on its own thread: a job in line must not use up a request thread."""
+    thread = Thread(target=run_object_job, args=(scan_id, options, turn),
+                    name=f"object-job-{scan_id}", daemon=True)
+    thread.start()
+    return thread
+
+
 def run_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = None) -> None:
     """Wait in line for the shared admission, then reconstruct. One heavy job runs at a time."""
     if turn is None:
@@ -1064,7 +1100,11 @@ def run_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = 
     finally:
         # Admitted, failed or crashed: never hold up the jobs behind.
         job_line.leave(turn)
-    reservation.run(_run_object_job, scan_id, options)
+    with job_line.running:
+        if job_line.closed:
+            reservation.close()
+            return
+        reservation.run(_run_object_job, scan_id, options)
 
 
 def _wait_for_turn(scan_id: str, turn: Turn) -> Reservation:
