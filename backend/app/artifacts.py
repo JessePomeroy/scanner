@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat as stat_module
@@ -43,6 +44,8 @@ class OpenedArtifact:
 
     descriptor: ArtifactDescriptor
     file: BinaryIO
+    # Strong HTTP validator for the bytes behind ``file``.
+    etag: str
 
 
 def list_downloadable_artifacts(
@@ -150,7 +153,38 @@ def open_downloadable_artifact(
             media_type=artifact.media_type,
         ),
         file=file,
+        # Read from the opened inode, so it can never describe a file that
+        # replaced it. ctime catches same-size rewrites that restore the mtime.
+        etag=(
+            f'"{target_stat.st_ino:x}-{target_stat.st_size:x}'
+            f'-{target_stat.st_mtime_ns:x}-{target_stat.st_ctime_ns:x}"'
+        ),
     )
+
+
+def select_byte_range(range_header: str, size: int) -> tuple[int, int] | None:
+    """Return the (start, length) one ``Range`` header asks for.
+
+    ``None`` means "send the whole file", which HTTP allows for headers that are
+    malformed or ask for several ranges. Raises ``ValueError`` when the range is
+    valid but holds none of the file's bytes.
+    """
+    match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", range_header.strip(), re.IGNORECASE)
+    if match is None or size == 0:
+        return None
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+        if last and int(last) < start:
+            return None
+    elif last:
+        start, end = max(size - int(last), 0), size - 1
+    else:
+        return None
+    if start >= size:
+        raise ValueError("Requested range is outside the file")
+    return start, end - start + 1
 
 
 def rebase_output_paths(

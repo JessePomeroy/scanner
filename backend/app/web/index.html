@@ -99,6 +99,8 @@ let shown = null;          // which screen is drawn, so polling does not redraw 
 let uploading = null;      // {percent, error} while a ZIP is being sent
 let lastPercent = 3;       // progress bar position on the working screen
 let homeKey = null;        // what the home screen last drew
+let homeJobs = null;       // the last list received, kept while the computer cannot be reached
+let homeRequest = null;    // the newest list request; answers to older ones are ignored
 
 const QUALITY = {preview: ["Fast", "about 8 minutes"], detail: ["Detailed", "about 12 minutes"]};
 const DOWNLOADS = [
@@ -168,21 +170,48 @@ function stop() {
 async function home() {
   stop();
   homeLink.hidden = true;
-  let jobs = [];
-  let problem = null;
-  try { jobs = await api("/scans?limit=50"); } catch (error) { problem = error.message; }
-  if (!atHome()) return;
-  // Redraw only when something changed, so focus and screen readers are left alone.
-  const key = JSON.stringify([jobs.map((job) => [job.scan_id, job.status, job.stage, job.image_count]),
-                              problem, uploading && [uploading.error, Boolean(uploading)]]);
-  const working = jobs.some((job) => (job.status === "received" || job.status === "processing")
-    && !["awaiting_box", "awaiting_masks", "awaiting_scope"].includes(job.stage));
-  if (shown === "home" && key === homeKey) {
-    timer = setTimeout(home, working ? 4000 : 15000);
-    return;
+  // Uploading does not need the list, so it is offered before the list arrives.
+  if (shown !== "home") {
+    homeKey = null;
+    show("home", el("div", {id: "home-upload"}), el("div", {id: "home-problem"}),
+      el("div", {id: "home-list"}, el("div", {class: "card muted"}, "Loading the scans")));
   }
-  homeKey = key;
+  drawUpload();
+  if (homeRequest) homeRequest.abort();
+  const request = homeRequest = new AbortController();
+  // A connection that died without an error would otherwise never be retried.
+  const limit = setTimeout(() => request.abort(), 20000);
+  let problem = null;
+  try {
+    const jobs = await api("/scans/summary?limit=50", {signal: request.signal});
+    if (request === homeRequest) homeJobs = jobs;
+  } catch (error) {
+    problem = error.status ? error.message : "The computer cannot be reached. This page will carry on by itself when it answers.";
+  }
+  clearTimeout(limit);
+  if (request !== homeRequest || !atHome()) return;
+  drawProblem(problem);
+  drawList();
+  const working = (homeJobs || []).some((job) => (job.status === "received" || job.status === "processing")
+    && !["awaiting_box", "awaiting_masks", "awaiting_scope"].includes(job.stage));
+  timer = setTimeout(home, working || problem ? 4000 : 15000);
+}
 
+// Each part is redrawn only when it changed, so focus and screen readers are left alone.
+function drawProblem(problem) {
+  const slot = document.getElementById("home-problem");
+  if (slot.textContent !== (problem || "")) slot.replaceChildren(...(problem ? [el("div", {class: "card error"}, problem)] : []));
+}
+
+function drawUpload() {
+  const slot = document.getElementById("home-upload");
+  const state = uploading ? uploading.error || "sending" : "ready";
+  if (slot.dataset.state === state) return;
+  slot.dataset.state = state;
+  slot.replaceChildren(uploading ? uploadCard() : dropCard());
+}
+
+function dropCard() {
   const input = el("input", {type: "file", accept: ".zip,application/zip", hidden: true,
     onchange: () => input.files[0] && upload(input.files[0])});
   const drop = el("div", {class: "card drop"},
@@ -197,7 +226,14 @@ async function home() {
     const file = event.dataTransfer.files[0];
     if (file) upload(file);
   });
+  return drop;
+}
 
+function drawList() {
+  const jobs = homeJobs || [];
+  const key = JSON.stringify(jobs.map((job) => [job.scan_id, job.status, job.stage, job.image_count]));
+  if (key === homeKey) return;
+  homeKey = key;
   const list = el("ul", {class: "scans"}, jobs.map((job) => {
     const [label, tone] = summary(job);
     const photos = job.image_count ? `${job.image_count} photos` : "";
@@ -208,11 +244,8 @@ async function home() {
       el("span", {class: `tag ${tone}`}, label)));
   }));
 
-  show("home",
-    uploading ? uploadCard() : drop,
-    problem ? el("div", {class: "card error"}, problem) :
-    jobs.length ? el("div", {class: "card"}, el("h2", {}, "Scans"), list) : null);
-  timer = setTimeout(home, working ? 4000 : 15000);
+  document.getElementById("home-list").replaceChildren(
+    ...(jobs.length ? [el("div", {class: "card"}, el("h2", {}, "Scans"), list)] : []));
 }
 
 function uploadCard() {
@@ -364,6 +397,11 @@ async function boxScreen(job) {
   let box = null;
   let drag = null;
   let ready = false;       // the photo on screen is the one a box would be sent for
+  let way = 1;             // the direction last stepped, 1 or -1
+  let retry = null;
+  const ahead = new Map(); // photos fetched before they are asked for, by index
+  const beside = (delta) => (index + delta * stride + photos.length * stride) % photos.length;
+  const address = (at) => `/scans/${id}/photos/${photos[at].frame_id}?max_size=1280`;
 
   const saved = JSON.parse(localStorage.getItem("scanner-options") || "{}");
   const options = {preset: saved.preset === "detail" ? "detail" : "preview", retro: saved.retro === true,
@@ -382,12 +420,42 @@ async function boxScreen(job) {
     ready = false;
     drag = null;
     draw();
-    image.src = `/scans/${id}/photos/${photos[index].frame_id}?max_size=1280`;
+    clearTimeout(retry);
+    problem.hidden = true;
+    image.src = address(index);
+    // The photo being waited for gets the whole connection.
+    for (const [at, early] of ahead) {
+      if (at === index || early.complete) continue;
+      ahead.delete(at);
+      early.onerror = null;
+      early.src = "";
+    }
   }
-  image.addEventListener("load", () => { ready = true; problem.hidden = true; });
+  // Fetch the neighbours one at a time, only while the photo on screen is loaded.
+  // They only fill the browser's cache; what is on screen changes in load() alone.
+  function fetchAhead() {
+    if (!ready || !image.isConnected) return;
+    const wanted = [beside(way), beside(-way)].filter((at) => at !== index);
+    for (const at of ahead.keys()) if (!wanted.includes(at)) ahead.delete(at);
+    const at = wanted.find((next) => !ahead.has(next) || !ahead.get(next).complete);
+    if (at === undefined || ahead.has(at)) return;
+    const early = new Image();
+    ahead.set(at, early);
+    early.onload = fetchAhead;
+    early.onerror = () => ahead.delete(at);
+    early.src = address(at);
+  }
+  image.addEventListener("load", () => {
+    if (!image.complete) return;  // a late event from the photo before this one
+    ready = true;
+    problem.hidden = true;
+    fetchAhead();
+  });
   image.addEventListener("error", () => {
-    problem.textContent = "That photo could not be loaded. Pick another one.";
+    problem.textContent = "That photo could not be loaded. Trying again, or pick another one.";
     problem.hidden = false;
+    clearTimeout(retry);
+    retry = setTimeout(() => { if (image.isConnected) image.src = address(index); }, 2000);
   });
   function draw() {
     go.disabled = !box;
@@ -453,7 +521,8 @@ async function boxScreen(job) {
 
   const position = el("span", {class: "muted small"});
   const move = (delta) => {
-    index = (index + delta * stride + photos.length * stride) % photos.length;
+    way = delta;
+    index = beside(delta);
     position.textContent = `Photo ${index + 1} of ${photos.length}`;
     hint.textContent = "Drag a box around the whole object.";
     load();
@@ -552,6 +621,9 @@ function route() {
   home();
 }
 window.addEventListener("hashchange", route);
+// Back online, or back to this tab: refresh now rather than at the next poll.
+window.addEventListener("online", refreshHome);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshHome(); });
 route();
 </script>
 </body>

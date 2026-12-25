@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import os
 import shutil
@@ -14,7 +16,7 @@ from urllib.parse import quote
 import uuid
 from time import monotonic, perf_counter, time_ns
 
-from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -23,9 +25,9 @@ from app.artifacts import (
     ArtifactUnavailableError,
     UnsafeArtifactPathError,
     bundle_textured_mesh,
-    list_downloadable_artifacts,
     open_downloadable_artifact,
     rebase_output_paths,
+    select_byte_range,
 )
 from app.colmap_runner import ColmapConfig, run_colmap_dense_pipeline, run_colmap_pipeline
 from app.density_budget import inspect_ply_point_budget
@@ -64,6 +66,12 @@ from app.openmvs_runner import (
     openmvs_mesh_input_cloud_path,
     run_openmvs_pipeline,
     validate_openmvs_config_masks,
+)
+from app.point_cloud_preview import (
+    OPENMVS_CLOUDS,
+    ensure_preview,
+    list_artifacts_with_previews,
+    outputs_with_previews,
 )
 from app.reconstruction_region import (
     ReconstructionRegion,
@@ -175,6 +183,34 @@ def health_check() -> dict[str, str]:
 def list_scan_jobs(limit: int = Query(50, ge=1, le=200)) -> list[JobRecord]:
     """Return recent scan jobs, newest first."""
     return jobs.list(limit=limit)
+
+
+# Only what the web page's list draws. Leaving out `updated_at` and `message`
+# keeps the answer identical while a job merely reports progress.
+SUMMARY_FIELDS = ("scan_id", "status", "stage", "image_count", "created_at")
+
+
+# Declared before /scans/{scan_id}, which would otherwise take this path.
+@app.get("/scans/summary")
+def list_scan_summaries(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Return the slim list the web page polls, or 304 when it has not changed.
+
+    The tag is a hash of the answer itself, built from the job records on every
+    request, so it cannot outlive a change and survives a backend restart.
+    """
+    body = json.dumps(
+        [{name: getattr(job, name) for name in SUMMARY_FIELDS} for job in jobs.list(limit=limit)],
+        separators=(",", ":"),
+    ).encode()
+    tag = f'"{sha256(body).hexdigest()[:32]}"'
+    headers = {"ETag": tag, "Cache-Control": "private, no-cache"}
+    # The header may list several tags or carry a W/ prefix added by a proxy.
+    if tag in (if_none_match or ""):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @app.post("/scans", response_model=JobRecord)
@@ -679,9 +715,11 @@ def delete_scan(scan_id: str) -> dict[str, str]:
 def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
     record = get_scan_status(scan_id)
     try:
-        artifacts = list_downloadable_artifacts(
+        artifacts = list_artifacts_with_previews(
             record.outputs,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
+            # Scans finished before previews existed get theirs on first listing.
+            create=record.status == "complete",
         )
     except ArtifactUnavailableError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -700,11 +738,11 @@ def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
 
 
 @app.get("/scans/{scan_id}/files/{relative_path:path}")
-def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
+def download_scan_file(scan_id: str, relative_path: str, request: Request) -> StreamingResponse:
     record = get_scan_status(scan_id)
     try:
         opened = open_downloadable_artifact(
-            record.outputs,
+            outputs_with_previews(record.outputs),
             relative_path,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
         )
@@ -714,15 +752,42 @@ def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     encoded_filename = quote(opened.descriptor.filename, safe="")
+    size = opened.descriptor.byte_count
+    headers = {
+        "Content-Disposition": "attachment; filename*=UTF-8''" + encoded_filename,
+        "Accept-Ranges": "bytes",
+        "ETag": opened.etag,
+    }
+
+    def condition(name: str) -> str:
+        return ",".join(request.headers.getlist(name))
+
     try:
+        # Both conditions keep a client from joining parts of two versions:
+        # If-Match refuses the request, If-Range restarts it from byte zero.
+        if_match = [tag.strip() for tag in condition("if-match").split(",")]
+        if if_match != [""] and "*" not in if_match and opened.etag not in if_match:
+            raise HTTPException(status_code=412, detail="This file has changed.",
+                                headers={"ETag": opened.etag})
+        selected = None
+        if condition("if-range") in ("", opened.etag):
+            try:
+                selected = select_byte_range(condition("range"), size)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=416, detail=str(error),
+                    headers={"ETag": opened.etag, "Content-Range": f"bytes */{size}"},
+                ) from error
+        start, length = selected or (0, size)
+        if selected:
+            headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{size}"
+        headers["Content-Length"] = str(length)
+        opened.file.seek(start)
         return StreamingResponse(
-            _stream_artifact(opened.file),
+            _stream_artifact(opened.file, length),
+            status_code=206 if selected else 200,
             media_type=opened.descriptor.media_type,
-            headers={
-                "Content-Disposition": (
-                    "attachment; filename*=UTF-8''" + encoded_filename
-                )
-            },
+            headers=headers,
             background=BackgroundTask(opened.file.close),
         )
     except BaseException:
@@ -730,9 +795,12 @@ def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
         raise
 
 
-def _stream_artifact(file: BinaryIO, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+def _stream_artifact(
+    file: BinaryIO, remaining: int, chunk_size: int = 1024 * 1024
+) -> Iterator[bytes]:
     try:
-        while chunk := file.read(chunk_size):
+        while remaining and (chunk := file.read(min(chunk_size, remaining))):
+            remaining -= len(chunk)
             yield chunk
     finally:
         file.close()
@@ -1555,6 +1623,9 @@ def publish_delivery_outputs(scan_root: Path, outputs: dict[str, str]) -> None:
         path = scan_root / relative
         if path.is_file() and not path.is_symlink():
             outputs[name] = str(path)
+    for name in OPENMVS_CLOUDS:
+        if name in outputs:
+            ensure_preview(Path(outputs[name]))
 
 
 def _active_scan_root(scan_id: str) -> Path:
