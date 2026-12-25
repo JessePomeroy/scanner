@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
 import struct
 import tempfile
+from typing import Callable, Iterable, TypeVar
 
 from PIL import Image
+
+
+Item = TypeVar("Item")
+Result = TypeVar("Result")
 
 
 class MaskValidationError(ValueError):
@@ -29,6 +35,24 @@ class MaskValidationResult:
             "mask_count": self.mask_count,
             "complete": self.image_count == self.mask_count,
         }
+
+
+def photo_worker_count() -> int:
+    """Threads for per-photo work: the CPUs this process may use, at most eight.
+
+    Each thread can hold a full-size decoded photo, so the cap also bounds memory.
+    """
+    return min(8, len(os.sched_getaffinity(0)))
+
+
+def map_photos(function: Callable[[Item], Result], items: Iterable[Item]) -> list[Result]:
+    """Run per-photo work in threads, keeping order.
+
+    The error raised is the one for the earliest failing item, as in a plain loop;
+    work that has not started by then is cancelled.
+    """
+    with ThreadPoolExecutor(photo_worker_count()) as pool:
+        return list(pool.map(function, items))
 
 
 def validate_capture_mask_png(path: Path, expected_size: tuple[int, int]) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -19,8 +20,9 @@ from app.mask_authoring import MaskAuthoringError, load_mask_authoring_plan, sin
 from app.mask_generator import MaskGenerationError, generate_mask_proposals
 from app.mask_review import MaskReviewBlockedError, MaskReviewError, accept_automatic_masks, load_mask_review
 from app.sam2_generator import Sam2MaskGenerator, Sam2Runtime, validate_sam2_inputs, verify_checkpoint
+from app.sam2_worker import prepare_photo
 from app.scan_metadata import load_scan_metadata
-from app.scan_validator import validate_scan_package
+from app.scan_validator import ScanValidationError, validate_scan_package
 from heavy_work_fixture import isolated_heavy_work
 
 
@@ -160,6 +162,54 @@ class Sam2GeneratorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.generate(invalid)
         self.assertFalse((self.root/"masks/proposed").exists())
+
+    def test_first_corrupt_mask_in_capture_order_is_the_one_reported(self):
+        def corrupt(command, **kwargs):
+            result = fake_worker(command,**kwargs)
+            directory = Path(command[command.index("--mask-dir")+1])
+            for index in (1,3):
+                path = directory/(Path(self.frames[index].image).name+".png")
+                path.write_bytes(path.read_bytes()[:-20])
+            return result
+        with self.assertRaisesRegex(ValueError,"frame_000001"):
+            self.generate(corrupt)
+        self.assertFalse((self.root/"masks/proposed").exists())
+
+    def test_corrupt_mask_blocks_promotion_and_package_validation(self):
+        self.generate()
+        path = self.root/"masks/proposed"/(Path(self.frames[2].image).name+".png")
+        original = path.read_bytes()
+        path.write_bytes(original[:-20])
+        with self.assertRaisesRegex(ScanValidationError,"frame_000002"):
+            validate_scan_package(self.root)
+        with self.assertRaisesRegex(MaskReviewError,"promotion validation"):
+            accept_automatic_masks(self.root)
+        self.assertEqual([item.name for item in (self.root/"masks").iterdir() if item.name.startswith(".capture")],[])
+        self.assertFalse((self.root/"masks/capture").exists())
+        path.write_bytes(original)
+        accept_automatic_masks(self.root)
+        path = self.root/"masks/capture"/(Path(self.frames[4].image).name+".png")
+        path.write_bytes(path.read_bytes()[:-20])
+        with self.assertRaisesRegex(ScanValidationError,"frame_000004"):
+            validate_scan_package(self.root)
+
+    def test_prepared_photo_matches_the_pixels_sam2_would_load_from_disk(self):
+        frame = self.frames[1]
+        source = self.root/frame.image
+        noise = Image.effect_noise(frame.resolution,90).convert("RGB")
+        noise.save(source,quality=95)
+        digest, (left,top,width,height), pixels = prepare_photo(source,frame,(683,1024))
+        self.assertEqual(digest,hashlib.sha256(source.read_bytes()).hexdigest())
+        self.assertEqual((left,top,width,height),(0,284,683,455))
+        with Image.open(source) as image:
+            proxy = Image.new("RGB",(683,1024))
+            proxy.paste(image.convert("RGB").resize((width,height),Image.Resampling.LANCZOS),(left,top))
+        proxy.save(self.root/"proxy.jpg",quality=95,subsampling=0)
+        with Image.open(self.root/"proxy.jpg") as image:
+            expected = image.convert("RGB").resize((1024,1024))
+        self.assertEqual(pixels.tobytes(),expected.tobytes())
+        with self.assertRaisesRegex(ValueError,"declared dimensions"):
+            prepare_photo(source,self.frames[0],(683,1024))
 
     def test_input_boundary_rejects_wrong_order_duplicate_names_paths_and_symlinks(self):
         for frames in (
