@@ -76,6 +76,27 @@ class ObjectPipelineInputTests(unittest.TestCase):
                     self.assertEqual(command[1],str(self.root/"dense/scene_dense.mvs"))
                     self.assertEqual(command[command.index("--mesh-file")+1],str(self.root/"dense/scene_mesh.ply"))
 
+    def fail_during_features(self, expected, target):
+        frames = load_scan_metadata(self.root/"metadata").frames
+        with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
+            generation = generate_mask_proposals(self.root, frames)
+        with patch("app.object_pipeline.generate_mask_proposals", return_value=generation), \
+                target, self.assertRaisesRegex(*expected):
+            reconstruct_object(validate_and_report_scan(self.root), "preview")
+        self.assertEqual(list(self.root.glob(".feature-photos.*")), [])
+
+    def test_small_photo_copies_are_removed_when_feature_extraction_fails(self):
+        def failing_command(command, **kwargs):
+            self.assertEqual(len(list(self.root.glob(".feature-photos.*"))), 1)
+            return SimpleNamespace(returncode=1)
+
+        self.fail_during_features((RuntimeError, "features-1 failed"),
+                                  patch("app.object_pipeline.subprocess.run", side_effect=failing_command))
+
+    def test_time_limit_while_shrinking_photos_is_reported_and_cleans_up(self):
+        self.fail_during_features((TimeoutError, "exceeded the reconstruction time limit"),
+                                  patch("app.object_pipeline.prepare_colmap_sparse_execution", side_effect=TimeoutError))
+
     def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
         frames = load_scan_metadata(self.root/"metadata").frames
         with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
