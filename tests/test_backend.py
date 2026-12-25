@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import importlib.util
 from io import BytesIO
@@ -41,6 +42,7 @@ from app.colmap_runner import (  # noqa: E402
 )
 from app.density_budget import PointCloudBudgetError, inspect_ply_point_budget  # noqa: E402
 from app.job_recovery import reconcile_interrupted_jobs  # noqa: E402
+from app import jobs as job_store_module  # noqa: E402
 from app.jobs import JobStore, JobTransitionError  # noqa: E402
 from app.mask_processor import (  # noqa: E402
     MaskValidationError,
@@ -2732,6 +2734,81 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
             jobs = store.list(limit=1)
 
         self.assertEqual([job.scan_id for job in jobs], ["valid"])
+
+    def test_job_store_list_parses_only_changed_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            for name in ("one", "two", "three"):
+                store.create(name)
+
+            with patch("app.jobs._SETTLED_AFTER_NS", -1), patch(
+                "app.jobs._parse_record", wraps=job_store_module._parse_record
+            ) as parse:
+                store.list()
+                self.assertEqual(parse.call_count, 3)
+                store.list()
+                self.assertEqual(parse.call_count, 3)
+                store.update("two", status="processing", stage="validating")
+                parse.reset_mock()
+                listed = {job.scan_id: job.status for job in store.list()}
+
+        self.assertEqual([call.args[0].stem for call in parse.call_args_list], ["two"])
+        self.assertEqual(listed, {"one": "received", "two": "processing", "three": "received"})
+
+    def test_job_store_list_sees_changes_made_outside_the_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("app.jobs._SETTLED_AFTER_NS", -1):
+            store = JobStore(Path(tmp))
+            path = Path(tmp) / "scan-1.json"
+            store.create("scan-1")
+            store.update("scan-1", status="failed", message="first")
+            self.assertEqual(store.list()[0].message, "first")
+            good = path.read_text()
+            before = path.stat()
+
+            # Same inode, size and restored mtime: only ctime tells them apart.
+            time.sleep(0.02)
+            path.write_text(good.replace("first", "again"))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(store.list()[0].message, "again")
+
+            replacement = Path(tmp) / "replacement.tmp"
+            replacement.write_text(good.replace("first", "third"))
+            os.replace(replacement, path)
+            self.assertEqual(store.list()[0].message, "third")
+
+            path.write_text(good[: len(good) // 2])
+            self.assertEqual(store.list(), [])
+            path.write_text(good)
+            self.assertEqual(store.list()[0].message, "first")
+
+            path.unlink()
+            self.assertEqual(store.list(), [])
+
+    def test_job_store_list_rereads_records_changed_moments_ago(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            store.create("scan-1")
+            store.list()
+            self.assertEqual(store._listed, {})
+
+    def test_job_store_list_returns_records_callers_may_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("app.jobs._SETTLED_AFTER_NS", -1):
+            store = JobStore(Path(tmp))
+            store.create("scan-1")
+            store.update("scan-1", status="failed", outputs={"mesh": "a.obj"})
+            for _ in range(2):
+                job = store.list()[0]
+                self.assertEqual((job.status, job.outputs), ("failed", {"mesh": "a.obj"}))
+                job.status = "complete"
+                job.outputs["mesh"] = "changed"
+
+    def test_job_store_reads_and_updates_do_not_wait_for_a_listing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            store.create("scan-1")
+            with ThreadPoolExecutor(max_workers=1) as executor, store._list_lock:
+                executor.submit(store.read, "scan-1").result(timeout=5)
+                executor.submit(store.update, "scan-1", status="failed").result(timeout=5)
 
     def test_job_store_records_lifecycle_timestamps_and_stages(self) -> None:
         start = datetime(2026, 7, 9, 12, 0, tzinfo=timezone.utc)
