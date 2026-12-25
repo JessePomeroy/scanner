@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -15,6 +16,11 @@ from PIL import Image
 
 from app.scan_validator import SUPPORTED_IMAGE_SUFFIXES
 from app.heavy_work import guarded, native_kwargs
+
+FEATURE_IMAGE_MAX_SIZE = 1600
+_EXIF_IFD, _FOCAL_PLANE_X_RESOLUTION = 0x8769, 0xA20E
+_MAX_EXIF_BYTES = 65533  # One JPEG segment, the most Pillow can write back.
+_SIMPLE_RADIAL = 2  # COLMAP's default camera model: focal, center x, center y, distortion.
 
 
 @dataclass(frozen=True)
@@ -191,11 +197,31 @@ def run_colmap_sparse_pipeline(scan_dir: Path, config: ColmapConfig | None = Non
 
 
 def prepare_colmap_sparse_execution(
-    scan_dir: Path, config: ColmapConfig
+    scan_dir: Path, config: ColmapConfig,
+    *, reduced_photos: Path | None = None, threads: int = 1, timeout_seconds: float | None = None,
 ) -> tuple[list[list[str]], dict[str, list[str]]]:
-    """Prepare replayable feature batches shared by API and GPU execution plans."""
+    """Prepare replayable feature batches shared by API and GPU execution plans.
+
+    With ``reduced_photos``, large photos are shrunk into that empty folder while
+    they are checked, and their features are read from there. The caller must then
+    run ``restore_colmap_photo_pixels`` after feature extraction.
+    """
     feature, matcher, mapper = build_colmap_sparse_commands(scan_dir, config)
-    groups = inspect_colmap_images(scan_dir)
+    if reduced_photos is None:
+        groups = inspect_colmap_images(scan_dir)
+    elif config.feature_mask_path is not None:
+        raise ValueError("Reduced COLMAP photos do not support feature masks")
+    else:
+        groups = reduce_colmap_images(scan_dir, reduced_photos, threads=threads, timeout_seconds=timeout_seconds)
+
+    def for_group(names: list[str]) -> list[str]:
+        # One camera covers the whole group, so its photos must all be one size.
+        if reduced_photos is None or not all((reduced_photos / name).is_file() for name in names):
+            return feature
+        command = list(feature)
+        command[command.index("--image_path") + 1] = str(reduced_photos)
+        return command
+
     # Separate reader instances give each resolution its own shared camera.
     # Image names remain unchanged, preserving masks and sequential matching's
     # filename order; folder regrouping would disrupt both contracts.
@@ -214,9 +240,9 @@ def prepare_colmap_sparse_execution(
             except FileExistsError:
                 if image_list.is_symlink() or image_list.read_text(encoding="utf-8") != content:
                     raise ValueError(f"Conflicting COLMAP image list: {image_list}")
-            features.append(feature + ["--image_list_path", str(image_list)])
+            features.append(for_group(names) + ["--image_list_path", str(image_list)])
     else:
-        features.append(feature)
+        features.append(for_group([name for names in groups.values() for name in names]))
     return [*features, matcher, mapper], groups
 
 
@@ -248,10 +274,9 @@ def record_colmap_intake(
     return intake
 
 
-def inspect_colmap_images(scan_dir: Path) -> dict[str, list[str]]:
-    """Decode supported inputs and group equal pixel dimensions without moving files."""
-    images = scan_dir / "images"
-    groups: dict[str, list[str]] = {}
+def _colmap_input_names(images: Path) -> list[str]:
+    """List supported inputs by their name below the images folder, refusing unsafe ones."""
+    names = []
     for path in sorted(images.rglob("*")):
         if path.suffix.lower() not in SUPPORTED_IMAGE_SUFFIXES or not path.is_file():
             continue
@@ -261,16 +286,153 @@ def inspect_colmap_images(scan_dir: Path) -> dict[str, list[str]]:
         name = relative.as_posix()
         if "\n" in name or "\r" in name:
             raise ValueError("COLMAP image names cannot contain line breaks")
-        try:
-            with Image.open(path) as image:
-                image.load()
-                width, height = image.size
-        except OSError as error:
-            raise ValueError(f"Unable to decode COLMAP input: {name}") from error
+        names.append(name)
+    return names
+
+
+def _group_by_resolution(names: list[str], sizes: list[tuple[int, int]]) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {}
+    for name, (width, height) in zip(names, sizes, strict=True):
         groups.setdefault(f"{width}x{height}", []).append(name)
     if not groups:
         raise ValueError("No decodable COLMAP input images")
     return groups
+
+
+def inspect_colmap_images(scan_dir: Path) -> dict[str, list[str]]:
+    """Decode supported inputs and group equal pixel dimensions without moving files."""
+    images = scan_dir / "images"
+    names = _colmap_input_names(images)
+    sizes = []
+    for name in names:
+        try:
+            with Image.open(images / name) as image:
+                image.load()
+                sizes.append(image.size)
+        except OSError as error:
+            raise ValueError(f"Unable to decode COLMAP input: {name}") from error
+    return _group_by_resolution(names, sizes)
+
+
+def reduce_colmap_images(
+    scan_dir: Path, destination: Path, *, threads: int, timeout_seconds: float | None = None,
+) -> dict[str, list[str]]:
+    """Check inputs like ``inspect_colmap_images``, also saving small copies of large photos."""
+    images = scan_dir / "images"
+    names = _colmap_input_names(images)
+    with ThreadPoolExecutor(threads) as pool:
+        # On failure or timeout, map cancels every photo that has not started.
+        sizes = list(pool.map(
+            lambda name: _reduce_photo(images, destination, name), names,
+            timeout=None if timeout_seconds is None else max(0, timeout_seconds),
+        ))
+    return _group_by_resolution(names, sizes)
+
+
+def _reduced_size(width: int, height: int) -> tuple[int, int]:
+    """The size COLMAP itself shrinks a photo to before looking for features."""
+    longest = max(width, height)
+    if longest <= FEATURE_IMAGE_MAX_SIZE:
+        return width, height
+    scale = FEATURE_IMAGE_MAX_SIZE / longest
+    return int(width * scale), int(height * scale)
+
+
+def _reduce_photo(images: Path, destination: Path, name: str) -> tuple[int, int]:
+    """Decode one photo in full, save a small gray copy if that is safe, return its size."""
+    try:
+        with Image.open(images / name) as image:
+            size = image.size
+            target = _reduced_size(*size)
+            exif = image.info.get("exif", b"")
+            if target == size or not _can_reduce(image, exif):
+                image.load()
+                return size
+            # Shrinks during JPEG decoding; still reads all the photo's data.
+            image.draft("L", target)
+            gray = image.convert("L")
+    except OSError as error:
+        raise ValueError(f"Unable to decode COLMAP input: {name}") from error
+    if gray.size != target:
+        gray = gray.resize(target, Image.Resampling.LANCZOS)
+    path = destination / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # COLMAP reads focal length, location and orientation from the photo's EXIF.
+    gray.save(path, "JPEG", quality=97, exif=exif)
+    return size
+
+
+def _can_reduce(image: Image.Image, exif: bytes) -> bool:
+    if image.format not in ("JPEG", "MPO") or image.mode not in ("L", "RGB") or len(exif) > _MAX_EXIF_BYTES:
+        return False
+    try:
+        # This tag gives a focal length in original pixels, wrong for a small copy.
+        return _FOCAL_PLANE_X_RESOLUTION not in image.getexif().get_ifd(_EXIF_IFD)
+    except Exception:
+        return False
+
+
+def restore_colmap_photo_pixels(scan_dir: Path, groups: dict[str, list[str]]) -> None:
+    """Put cameras and keypoints read from reduced photos back in original pixels.
+
+    Only the exact reduced size is converted. Any other mismatch is left for
+    ``verify_colmap_image_intake`` to reject.
+    """
+    originals = {
+        name: tuple(int(dimension) for dimension in resolution.split("x"))
+        for resolution, names in groups.items() for name in names
+    }
+    if all(_reduced_size(*size) == size for size in originals.values()):
+        return
+    import numpy as np
+
+    database = scan_dir / "database.db"
+    if database.is_symlink():
+        raise ValueError("COLMAP database must not be a symbolic link")
+    try:
+        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)
+        try:
+            with connection:
+                cameras = {}
+                for image_id, name, camera_id, *size in connection.execute(
+                    "SELECT images.image_id, images.name, cameras.camera_id, cameras.width, cameras.height "
+                    "FROM images JOIN cameras ON images.camera_id = cameras.camera_id"
+                ).fetchall():
+                    original, reduced = originals.get(name), tuple(size)
+                    if original is None or reduced == original or reduced != _reduced_size(*original):
+                        continue
+                    cameras[camera_id] = original, reduced
+                    row = connection.execute(
+                        "SELECT cols, data FROM keypoints WHERE image_id = ?", (image_id,)
+                    ).fetchone()
+                    if row is None or not row[1]:
+                        continue
+                    if row[0] != 6:
+                        raise ValueError(f"Unexpected COLMAP keypoint format: {name}")
+                    # Columns are x, y and a 2x2 shape whose columns scale the same way.
+                    scale = np.tile(np.divide(original, reduced, dtype="<f4"), 3)
+                    keypoints = np.frombuffer(row[1], dtype="<f4").reshape(-1, 6) * scale
+                    connection.execute(
+                        "UPDATE keypoints SET data = ? WHERE image_id = ?", (keypoints.tobytes(), image_id)
+                    )
+                for camera_id, (original, reduced) in cameras.items():
+                    model, params = connection.execute(
+                        "SELECT model, params FROM cameras WHERE camera_id = ?", (camera_id,)
+                    ).fetchone()
+                    if model != _SIMPLE_RADIAL or len(params) != 32:
+                        raise ValueError("Unexpected COLMAP camera model")
+                    focal, _, _, distortion = struct.unpack("<4d", params)
+                    width, height = original
+                    connection.execute(
+                        "UPDATE cameras SET width = ?, height = ?, params = ? WHERE camera_id = ?",
+                        (width, height, struct.pack(
+                            "<4d", focal * max(original) / max(reduced), width / 2, height / 2, distortion,
+                        ), camera_id),
+                    )
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        raise ValueError("Unable to restore COLMAP photo pixels") from error
 
 
 def verify_colmap_image_intake(
