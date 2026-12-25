@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from io import BytesIO
+import fcntl
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event, Thread
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -478,6 +482,135 @@ class ObjectBoxAPITests(unittest.TestCase):
         job = self.jobs.read("phone-job")
         self.assertEqual((job.status, len(attempts)), ("failed", 1))
         self.assertIn("Cannot inspect", job.message)
+
+    def queue(self, count):
+        """Submit boxes for several scans; ids sort against submission order on purpose."""
+        ids = [f"scan-{count - index}" for index in range(count)]
+        for index, scan_id in enumerate(ids):
+            self.paused(scan_id)
+            self.start(scan_id)
+            checkpoint = self.main.PROCESSING_DIR / scan_id / "capture/metadata/object_box_checkpoint.json"
+            os.utime(checkpoint, ns=(index + 1, index + 1))
+        return ids
+
+    def run_line(self, ids, **patches):
+        """Run queued jobs, last submitted first, behind a held admission; return the start order."""
+        order = []
+        values = {"ADMISSION_POLL_SECONDS": 60, **patches}
+        with patch.multiple(self.main, **values), patch.object(
+            self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
+        ):
+            held = self.main.reserve_heavy_work("previous model")
+            threads = [Thread(target=self.main.run_object_job, args=(scan_id, ObjectBoxOptions()), daemon=True)
+                       for scan_id in reversed(ids)]
+            for thread in threads:
+                thread.start()
+            self.wait_for(lambda: len(self.main.job_line._waiting) == len(ids))
+            self.wait_for(lambda: all((self.jobs.read(scan_id).message or "").startswith("Waiting")
+                                      for scan_id in ids))
+            yield order
+            held.close()
+            for thread in threads:
+                thread.join(20)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(self.main.job_line._waiting, [])
+        yield order
+
+    def wait_for(self, condition):
+        deadline = monotonic() + 20
+        while not condition():
+            self.assertLess(monotonic(), deadline)
+            sleep(0.005)
+
+    def test_waiting_jobs_start_in_box_order_without_waiting_for_a_poll(self):
+        ids = self.queue(4)
+        line = self.run_line(ids)
+        self.assertEqual(next(line), [])
+        messages = {self.jobs.read(scan_id).message for scan_id in ids}
+        self.assertTrue(all("Scanner is busy" in message for message in messages), messages)
+        self.assertEqual(next(line), ids)  # the poll interval is a minute
+
+    def front_job_problem(self, problem):
+        ids = self.queue(3)
+        real = self.main.reserve_heavy_work
+        front_fails = Event()
+
+        def reserve(label):
+            if label.endswith(ids[0]) and front_fails.is_set():
+                raise problem
+            return real(label)
+
+        with patch.object(self.main, "reserve_heavy_work", side_effect=reserve):
+            line = self.run_line(ids)
+            next(line)
+            front_fails.set()
+            self.assertEqual(next(line), ids[1:])
+        return self.jobs.read(ids[0])
+
+    def test_front_job_that_fails_while_waiting_does_not_block_the_line(self):
+        self.assertEqual(self.front_job_problem(HeavyWorkUnavailable("broken")).status, "failed")
+
+    def test_front_job_that_crashes_while_waiting_does_not_block_the_line(self):
+        with patch("threading.excepthook") as crashed:
+            self.front_job_problem(RuntimeError("crash"))
+        crashed.assert_called_once()
+
+    def test_wait_limit_also_applies_to_jobs_behind_the_front(self):
+        ids = self.queue(3)
+        with patch.object(self.main, "ADMISSION_WAIT_SECONDS", 0.2), \
+                patch.object(self.main, "ADMISSION_POLL_SECONDS", 60):
+            held = self.main.reserve_heavy_work("previous model")
+            threads = [Thread(target=self.main.run_object_job, args=(scan_id, ObjectBoxOptions()), daemon=True)
+                       for scan_id in ids]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+                self.assertFalse(thread.is_alive())
+            held.close()
+        self.assertEqual(self.main.job_line._waiting, [])
+        for scan_id in ids:
+            job = self.jobs.read(scan_id)
+            self.assertEqual(job.status, "failed")
+            self.assertIn("Scanner is busy", job.message)
+            self.assertTrue((self.main.FAILED_DIR / scan_id).is_dir())
+
+    def test_admission_held_by_another_process_is_noticed_by_polling(self):
+        ids = self.queue(2)
+        order = []
+        descriptor = os.open(os.environ["SCANNER_HEAVY_LOCK"], os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)  # not a Reservation: nothing is notified
+        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 0.05), patch.object(
+            self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
+        ):
+            threads = [Thread(target=self.main.run_object_job, args=(scan_id, ObjectBoxOptions()), daemon=True)
+                       for scan_id in ids]
+            for thread in threads:
+                thread.start()
+            self.wait_for(lambda: len(self.main.job_line._waiting) == 2)
+            sleep(0.2)
+            self.assertEqual(order, [])
+            os.close(descriptor)
+            for thread in threads:
+                thread.join(20)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(order, ids)
+
+    def test_restart_with_several_queued_jobs_keeps_their_order(self):
+        import asyncio
+        ids = self.queue(5)
+        order = []
+
+        async def restart():
+            async with self.main.lifespan(self.main.app):
+                await asyncio.to_thread(self.wait_for, lambda: len(order) == len(ids))
+
+        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 60), patch.object(
+            self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
+        ):
+            asyncio.run(restart())
+        self.assertEqual(order, ids)
+        self.assertEqual(self.main.job_line._waiting, [])
 
     def test_job_queued_behind_another_resumes_after_a_backend_restart(self):
         from app.job_recovery import reconcile_interrupted_jobs

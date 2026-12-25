@@ -21,7 +21,7 @@ from app.mask_generator import (
     GeneratedMaskFrame, MaskGenerationError, MaskGenerationResult,
     _evaluate_quality, _publish_generation, _select_review_indices, _write_review_preview,
 )
-from app.mask_processor import validate_capture_mask_png
+from app.mask_processor import map_photos, validate_capture_mask_png
 from app.scan_metadata import FrameMetadata
 
 
@@ -114,7 +114,6 @@ class Sam2MaskGenerator:
             raise MaskGenerationError("SAM2 metadata workspace is unsafe")
         staging = Path(tempfile.mkdtemp(prefix=".proposed.", dir=masks_root))
         reviews = Path(tempfile.mkdtemp(prefix=".review.", dir=masks_root))
-        generated: list[GeneratedMaskFrame] = []
         try:
             with tempfile.TemporaryDirectory(prefix="scanner-sam2-") as temporary:
                 work = Path(temporary)
@@ -144,7 +143,8 @@ class Sam2MaskGenerator:
                 expected = {Path(frame.image).name + ".png" for frame in frames}
                 if {path.name for path in staging.iterdir()} != expected:
                     raise MaskGenerationError("SAM2 produced an incomplete mask set")
-                for frame in frames:
+
+                def check(frame: FrameMetadata) -> GeneratedMaskFrame:
                     name = Path(frame.image).name + ".png"
                     mask_path = staging / name
                     if mask_path.is_symlink() or not mask_path.is_file():
@@ -158,22 +158,26 @@ class Sam2MaskGenerator:
                         float(np.dot(np.arange(width)+.5, values.sum(axis=0)) / count / width),
                         float(np.dot(np.arange(height)+.5, values.sum(axis=1)) / count / height),
                     )
-                    generated.append(GeneratedMaskFrame(
+                    return GeneratedMaskFrame(
                         frame.id, frame.image, f"masks/proposed/{name}", None,
                         "sam2_box_seed" if frame.id == frames[seed_index].id else "sam2_temporal",
                         (frames[seed_index].id,), count / values.size, centroid, 0,
-                    ))
+                    )
+
+                generated = map_photos(check, frames)
             blocking, warnings = _evaluate_quality(generated)
             # Motion/area changes are triage hints, not proof that the selected object was lost.
             warnings = (*warnings, *(item for item in blocking if item["code"] != "empty_mask"))
             blocking = tuple(item for item in blocking if item["code"] == "empty_mask")
             indices = _select_review_indices(generated)
-            preview_paths = []
-            for index in indices:
+
+            def write_preview(index: int) -> str:
                 frame = generated[index]
                 name = Path(frame.mask).name
                 _write_review_preview(scan_root / frame.image, staging / name, reviews / name)
-                preview_paths.append(f"masks/review/{name}")
+                return f"masks/review/{name}"
+
+            preview_paths = map_photos(write_preview, indices)
             result = MaskGenerationResult(
                 "needs_correction" if blocking else "awaiting_review", self.identifier, plan.revision,
                 masks_root / "proposed", metadata / "mask_generation.json", tuple(generated),

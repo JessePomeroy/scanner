@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import os
 import shutil
@@ -12,9 +14,9 @@ from threading import Thread
 from typing import Annotated, BinaryIO, Iterator, Literal
 from urllib.parse import quote
 import uuid
-from time import monotonic, perf_counter, sleep
+from time import monotonic, perf_counter, time_ns
 
-from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -23,9 +25,9 @@ from app.artifacts import (
     ArtifactUnavailableError,
     UnsafeArtifactPathError,
     bundle_textured_mesh,
-    list_downloadable_artifacts,
     open_downloadable_artifact,
     rebase_output_paths,
+    select_byte_range,
 )
 from app.colmap_runner import ColmapConfig, run_colmap_dense_pipeline, run_colmap_pipeline
 from app.density_budget import inspect_ply_point_budget
@@ -34,9 +36,12 @@ from app.heavy_work import (
     HeavyWorkBusy,
     HeavyWorkUnavailable,
     Reservation,
+    freed_count,
     heavy_work,
     reserve_heavy_work,
+    wait_for_admission,
 )
+from app.job_line import JobLine, Turn
 from app.jobs import InvalidScanIDError, JobClaimError, JobStore
 from app.mask_undistorter import convert_capture_mask_set
 from app.mask_generator import MaskGenerationError, generate_mask_proposals
@@ -61,6 +66,12 @@ from app.openmvs_runner import (
     openmvs_mesh_input_cloud_path,
     run_openmvs_pipeline,
     validate_openmvs_config_masks,
+)
+from app.point_cloud_preview import (
+    OPENMVS_CLOUDS,
+    ensure_preview,
+    list_artifacts_with_previews,
+    outputs_with_previews,
 )
 from app.reconstruction_region import (
     ReconstructionRegion,
@@ -95,6 +106,7 @@ from app.object_box import (
     frame_for_box,
     load_object_box_checkpoint,
     needs_object_box,
+    object_box_checkpoint_time,
     parse_object_box_request,
     publish_object_box_checkpoint,
 )
@@ -116,8 +128,10 @@ async def lifespan(_: FastAPI):
         failed_dir=FAILED_DIR,
         queued=set(queued),
     )
+    # Everyone joins the line before anyone starts, so the order survives a restart.
+    turns = {scan_id: join_job_line(scan_id) for scan_id in queued}
     for scan_id, options in queued.items():
-        Thread(target=run_object_job, args=(scan_id, options),
+        Thread(target=run_object_job, args=(scan_id, options, turns[scan_id]),
                name=f"object-job-{scan_id}", daemon=True).start()
     yield
 
@@ -135,6 +149,7 @@ for directory in [INCOMING_DIR, PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR, JOBS_
     directory.mkdir(parents=True, exist_ok=True)
 
 jobs = JobStore(JOBS_DIR)
+job_line = JobLine()
 # Inside incoming, so a finished upload is moved there without copying.
 uploads = ResumableUploads(INCOMING_DIR / "resumable")
 
@@ -172,6 +187,34 @@ def health_check() -> dict[str, str]:
 def list_scan_jobs(limit: int = Query(50, ge=1, le=200)) -> list[JobRecord]:
     """Return recent scan jobs, newest first."""
     return jobs.list(limit=limit)
+
+
+# Only what the web page's list draws. Leaving out `updated_at` and `message`
+# keeps the answer identical while a job merely reports progress.
+SUMMARY_FIELDS = ("scan_id", "status", "stage", "image_count", "created_at")
+
+
+# Declared before /scans/{scan_id}, which would otherwise take this path.
+@app.get("/scans/summary")
+def list_scan_summaries(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Return the slim list the web page polls, or 304 when it has not changed.
+
+    The tag is a hash of the answer itself, built from the job records on every
+    request, so it cannot outlive a change and survives a backend restart.
+    """
+    body = json.dumps(
+        [{name: getattr(job, name) for name in SUMMARY_FIELDS} for job in jobs.list(limit=limit)],
+        separators=(",", ":"),
+    ).encode()
+    tag = f'"{sha256(body).hexdigest()[:32]}"'
+    headers = {"ETag": tag, "Cache-Control": "private, no-cache"}
+    # The header may list several tags or carry a W/ prefix added by a proxy.
+    if tag in (if_none_match or ""):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @dataclass(frozen=True)
@@ -787,9 +830,11 @@ def delete_scan(scan_id: str) -> dict[str, str]:
 def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
     record = get_scan_status(scan_id)
     try:
-        artifacts = list_downloadable_artifacts(
+        artifacts = list_artifacts_with_previews(
             record.outputs,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
+            # Scans finished before previews existed get theirs on first listing.
+            create=record.status == "complete",
         )
     except ArtifactUnavailableError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -808,11 +853,11 @@ def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
 
 
 @app.get("/scans/{scan_id}/files/{relative_path:path}")
-def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
+def download_scan_file(scan_id: str, relative_path: str, request: Request) -> StreamingResponse:
     record = get_scan_status(scan_id)
     try:
         opened = open_downloadable_artifact(
-            record.outputs,
+            outputs_with_previews(record.outputs),
             relative_path,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
         )
@@ -822,15 +867,42 @@ def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     encoded_filename = quote(opened.descriptor.filename, safe="")
+    size = opened.descriptor.byte_count
+    headers = {
+        "Content-Disposition": "attachment; filename*=UTF-8''" + encoded_filename,
+        "Accept-Ranges": "bytes",
+        "ETag": opened.etag,
+    }
+
+    def condition(name: str) -> str:
+        return ",".join(request.headers.getlist(name))
+
     try:
+        # Both conditions keep a client from joining parts of two versions:
+        # If-Match refuses the request, If-Range restarts it from byte zero.
+        if_match = [tag.strip() for tag in condition("if-match").split(",")]
+        if if_match != [""] and "*" not in if_match and opened.etag not in if_match:
+            raise HTTPException(status_code=412, detail="This file has changed.",
+                                headers={"ETag": opened.etag})
+        selected = None
+        if condition("if-range") in ("", opened.etag):
+            try:
+                selected = select_byte_range(condition("range"), size)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=416, detail=str(error),
+                    headers={"ETag": opened.etag, "Content-Range": f"bytes */{size}"},
+                ) from error
+        start, length = selected or (0, size)
+        if selected:
+            headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{size}"
+        headers["Content-Length"] = str(length)
+        opened.file.seek(start)
         return StreamingResponse(
-            _stream_artifact(opened.file),
+            _stream_artifact(opened.file, length),
+            status_code=206 if selected else 200,
             media_type=opened.descriptor.media_type,
-            headers={
-                "Content-Disposition": (
-                    "attachment; filename*=UTF-8''" + encoded_filename
-                )
-            },
+            headers=headers,
             background=BackgroundTask(opened.file.close),
         )
     except BaseException:
@@ -838,9 +910,12 @@ def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
         raise
 
 
-def _stream_artifact(file: BinaryIO, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+def _stream_artifact(
+    file: BinaryIO, remaining: int, chunk_size: int = 1024 * 1024
+) -> Iterator[bytes]:
     try:
-        while chunk := file.read(chunk_size):
+        while remaining and (chunk := file.read(min(chunk_size, remaining))):
+            remaining -= len(chunk)
             yield chunk
     finally:
         file.close()
@@ -966,32 +1041,62 @@ def queued_object_jobs() -> dict[str, ObjectBoxOptions]:
     return queued
 
 
-def run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
-    """Wait for the shared admission, then reconstruct. One heavy job runs at a time."""
+def join_job_line(scan_id: str) -> Turn:
+    """Take a place by when the box was submitted, which the checkpoint records."""
+    try:
+        submitted = object_box_checkpoint_time(find_scan_root(PROCESSING_DIR / scan_id))
+    except (OSError, ScanValidationError):
+        submitted = time_ns()
+    turn = (submitted, scan_id)
+    job_line.join(turn)
+    return turn
+
+
+def run_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = None) -> None:
+    """Wait in line for the shared admission, then reconstruct. One heavy job runs at a time."""
+    if turn is None:
+        turn = join_job_line(scan_id)
+    try:
+        reservation = _wait_for_turn(scan_id, turn)
+    except HeavyWorkBusy as error:
+        record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
+        return
+    finally:
+        # Admitted, failed or crashed: never hold up the jobs behind.
+        job_line.leave(turn)
+    reservation.run(_run_object_job, scan_id, options)
+
+
+def _wait_for_turn(scan_id: str, turn: Turn) -> Reservation:
+    """Return the admission, or raise HeavyWorkBusy when waiting is over or pointless."""
     deadline = monotonic() + ADMISSION_WAIT_SECONDS
     announced = False
+    waiting = HeavyWorkBusy("Scanner is busy: another model is ahead of this one.")
     while True:
-        try:
-            reservation = reserve_heavy_work(f"API object reconstruction {scan_id}")
-            break
-        except HeavyWorkUnavailable as error:
-            record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
-            return
-        except HeavyWorkBusy as error:
-            if monotonic() >= deadline:
-                record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
-                return
-            if not announced:
-                reason = str(error).replace(" Wait for it to finish, then retry manually.", "")
-                jobs.update(
-                    scan_id,
-                    status="processing",
-                    stage="reconstructing",
-                    message=f"Waiting to start automatically. {reason}",
-                )
-                announced = True
-            sleep(ADMISSION_POLL_SECONDS)
-    reservation.run(_run_object_job, scan_id, options)
+        freed = freed_count()
+        if job_line.is_first(turn):
+            try:
+                return reserve_heavy_work(f"API object reconstruction {scan_id}")
+            except HeavyWorkUnavailable:
+                raise
+            except HeavyWorkBusy as error:
+                waiting = error
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise waiting
+        if not announced:
+            reason = str(waiting).replace(" Wait for it to finish, then retry manually.", "")
+            jobs.update(
+                scan_id,
+                status="processing",
+                stage="reconstructing",
+                message=f"Waiting to start automatically. {reason}",
+            )
+            announced = True
+        if job_line.is_first(turn):
+            wait_for_admission(freed, min(ADMISSION_POLL_SECONDS, remaining))
+        else:
+            job_line.wait_until_first(turn, deadline)
 
 
 def _run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
@@ -1633,6 +1738,9 @@ def publish_delivery_outputs(scan_root: Path, outputs: dict[str, str]) -> None:
         path = scan_root / relative
         if path.is_file() and not path.is_symlink():
             outputs[name] = str(path)
+    for name in OPENMVS_CLOUDS:
+        if name in outputs:
+            ensure_preview(Path(outputs[name]))
 
 
 def _active_scan_root(scan_id: str) -> Path:

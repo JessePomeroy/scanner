@@ -153,8 +153,8 @@ final class PostCaptureMaskEditorStore: ObservableObject {
                 try Task.checkCancellation()
                 do {
                     let writer = ScanPackageWriter()
-                    _ = try writer.saveMaskAuthoringPlan(plan, in: scanDirectory)
-                    _ = try writer.zipScanFolder(at: scanDirectory)
+                    let savedPlanURL = try writer.saveMaskAuthoringPlan(plan, in: scanDirectory)
+                    _ = try writer.updateScanZip(at: scanDirectory, changedFile: savedPlanURL)
                 } catch {
                     if let priorData {
                         try? priorData.write(to: planURL, options: .atomic)

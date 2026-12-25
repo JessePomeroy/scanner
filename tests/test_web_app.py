@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 import importlib.util
+import json
 from pathlib import Path
 import re
 import sys
@@ -70,7 +71,7 @@ class WebAppTests(unittest.TestCase):
         routes = {(method, route.path) for route in self.main.app.routes
                   for method in getattr(route, "methods", ())}
         called = {
-            ("GET", "/scans"), ("GET", "/scans/{scan_id}"),
+            ("GET", "/scans/summary"), ("GET", "/scans/{scan_id}"),
             ("POST", "/uploads"), ("PATCH", "/uploads/{upload_id}"), ("DELETE", "/uploads/{upload_id}"),
             ("POST", "/uploads/{upload_id}/resume"), ("POST", "/uploads/{upload_id}/finish"),
             ("DELETE", "/scans/{scan_id}"), ("GET", "/scans/{scan_id}/photos"),
@@ -79,11 +80,58 @@ class WebAppTests(unittest.TestCase):
             ("GET", "/scans/{scan_id}/files/{relative_path:path}"),
         }
         self.assertTrue(called <= routes, called - routes)
-        for fragment in ("/photos", "/object-box", "/artifacts", "/thumbnail", "/files/",
+        for fragment in ("/photos", "/object-box", "/artifacts", "/thumbnail", "/files/", "/scans/summary?limit=50",
                          "run_reconstruction=true&object_preset=preview"):
             self.assertIn(fragment, page)
         # No third-party script, style or font: the page must work with no internet.
         self.assertEqual(re.findall(r"""(?:src|href)=["']https?://""", page), [])
+
+    def test_summary_is_slim_and_unchanged_polls_get_an_empty_304(self):
+        self.jobs.create("job")
+        self.jobs.update("job", status="processing", stage="validating")
+        self.jobs.update("job", status="processing", stage="reconstructing", image_count=3,
+                         message="Step 1 of 8: Masks.", outputs={"sparse": "/a/long/path"})
+        first = self.main.list_scan_summaries()
+        self.assertEqual(json.loads(first.body), [{
+            "scan_id": "job", "status": "processing", "stage": "reconstructing", "image_count": 3,
+            "created_at": self.jobs.read("job").created_at}])
+        self.assertEqual(first.headers["cache-control"], "private, no-cache")
+        tag = first.headers["etag"]
+        # A progress message is not drawn in the list, so it does not cost a download.
+        self.jobs.update("job", status="processing", stage="reconstructing", message="Step 2 of 8: Features.")
+        # A restarted backend and a tag weakened by a proxy must still match.
+        with patch.object(self.main, "jobs", JobStore(self.root / "jobs")):
+            for sent in (tag, f"W/{tag}", f'"other", {tag}'):
+                again = self.main.list_scan_summaries(if_none_match=sent)
+                self.assertEqual((again.status_code, again.body), (304, b""))
+                self.assertEqual(again.headers["etag"], tag)
+        self.assertEqual(self.main.list_scan_summaries(if_none_match='"other"').status_code, 200)
+
+    def test_summary_never_answers_304_after_a_visible_change(self):
+        self.jobs.create("job")
+        changes = [
+            lambda: self.jobs.update("job", status="processing", stage="validating"),
+            lambda: self.jobs.update("job", status="processing", stage="validating", image_count=3),
+            lambda: self.jobs.update("job", status="processing", stage="awaiting_box"),
+            lambda: self.jobs.update("job", status="processing", stage="reconstructing"),
+            lambda: self.jobs.update("job", status="failed", message="No."),
+            lambda: self.jobs.create("second"),
+            lambda: self.jobs.delete("job"),
+        ]
+        tag = self.main.list_scan_summaries().headers["etag"]
+        for number, change in enumerate(changes):
+            with self.subTest(change=number):
+                change()
+                response = self.main.list_scan_summaries(if_none_match=tag)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotEqual(response.headers["etag"], tag)
+                tag = response.headers["etag"]
+
+    def test_summary_is_not_taken_for_a_scan_id_and_the_phone_list_keeps_every_field(self):
+        paths = [route.path for route in self.main.app.routes if "GET" in getattr(route, "methods", ())]
+        self.assertLess(paths.index("/scans/summary"), paths.index("/scans/{scan_id}"))
+        self.jobs.create("job")
+        self.assertEqual(self.main.list_scan_jobs(limit=50), [self.jobs.read("job")])
 
     def test_thumbnail_is_the_first_photo_until_the_model_preview_exists(self):
         self.paused()

@@ -12,6 +12,7 @@ This is the flow the README describes; the page at `/` is a client of it.
 | Request | Purpose |
 | --- | --- |
 | `POST /scans?run_reconstruction=true&object_preset=preview` | Upload an Object scan. `detail` is the slower preset. Add `export_style=retro` and optionally `retro_triangles=500\|1000\|2000` for a low-poly copy. |
+| `GET /scans/summary?limit=50` | The short list the web page polls: id, status, stage, photo count and creation time. Send back its `ETag` in `If-None-Match` to get an empty `304` while nothing changed. |
 | `POST /uploads?size=BYTES&...` and the four requests under [Resumable uploads](#resumable-uploads) | The same upload in a form that survives a dropped connection. The page uses this; the phone app uses `POST /scans`. |
 | `GET /scans/{id}` | Job record. A job that needs its box is `processing` at stage `awaiting_box`. |
 | `GET /scans/{id}/photos` | Frame ids and sizes of the capture photos. |
@@ -313,7 +314,8 @@ public internet or an untrusted network.
 
 Updated API, reconstruction CLI, and desktop workers share one fail-fast heavy-job
 admission lock per OS user. One-box Object jobs wait for it and start by
-themselves. In the older review flow a busy initial reconstruction fails with a
+themselves, in the order their boxes were submitted, including after a backend
+restart. In the older review flow a busy initial reconstruction fails with a
 clear message, and a busy reviewed continuation stays at its checkpoint for
 manual retry. Native workers inherit the lock so a surviving
 child still excludes competing jobs if its Python supervisor exits. Existing
@@ -543,6 +545,17 @@ rejects traversal, symlinks, and multi-link files, serves only
 manifest-published outputs, and never exposes raw server paths as download
 instructions. File responses stream from the already-authorized no-follow file
 descriptor rather than reopening a validated pathname.
+
+`openmvs_dense_point_cloud` lists `scene_dense_preview.ply`, a sample of at most
+120,000 points that the iPhone app can open. For the full cloud, request
+`scene_dense.ply` in the same folder.
+
+Interrupted downloads can resume. File responses carry `Content-Length` and an
+`ETag` that changes whenever the file is replaced or rewritten, and a single
+`Range` is answered with `206`. Send the first response's `ETag` back as
+`If-Range`, as browsers do, so a file that changed in between restarts from the
+beginning. `curl -C -` alone does not send it; for a file that may have changed
+use `curl -C - -H 'If-Range: "<etag>"' ...`.
 
 For a textured backend result, download `textured_bundle` (`textured_mesh.zip`)
 instead of sharing the OBJ alone. The ZIP contains the OBJ, its referenced MTL
