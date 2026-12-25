@@ -12,6 +12,7 @@ This is the flow the README describes; the page at `/` is a client of it.
 | Request | Purpose |
 | --- | --- |
 | `POST /scans?run_reconstruction=true&object_preset=preview` | Upload an Object scan. `detail` is the slower preset. Add `export_style=retro` and optionally `retro_triangles=500\|1000\|2000` for a low-poly copy. |
+| `POST /uploads?size=BYTES&...` and the four requests under [Resumable uploads](#resumable-uploads) | The same upload in a form that survives a dropped connection. The page uses this; the phone app uses `POST /scans`. |
 | `GET /scans/{id}` | Job record. A job that needs its box is `processing` at stage `awaiting_box`. |
 | `GET /scans/{id}/photos` | Frame ids and sizes of the capture photos. |
 | `GET /scans/{id}/photos/{frame_id}?max_size=1280` | A reduced JPEG of one photo for drawing the box. |
@@ -36,6 +37,23 @@ Behaviour worth knowing:
 - With `SCANNER_OBJECT_UPLOADS=one_box`, an Object upload that asks for the
   older review steps is sent through this flow instead. Scene uploads are not
   affected.
+
+### Resumable uploads
+
+| Request | Purpose |
+| --- | --- |
+| `POST /uploads?size=BYTES` | Open an upload. Takes every option of `POST /scans` and answers `{"upload_id": ..., "offset": 0}`. |
+| `PATCH /uploads/{id}?offset=N` | Append the raw request body (not multipart) at byte `N`. Any split works, including the whole file at once. |
+| `POST /uploads/{id}/resume` | After a lost connection: stop the old one if it still looks open and answer with the `offset` to send from. |
+| `POST /uploads/{id}/finish` | Create the job. Answers like `POST /scans`; the scan id is the upload id, so repeating a finish whose answer was lost is safe. |
+| `DELETE /uploads/{id}` | Cancel and remove the partial file. |
+
+Bytes go straight to `scans/incoming/resumable/`, and finishing moves the file
+to `scans/incoming/` through the same job creation and checks as `POST /scans`.
+A wrong offset, a second simultaneous writer or an early finish answers 409,
+more bytes than declared (or a size over 16 GiB) 413, and a full disk 507; the
+bytes already stored stay usable. A partial file untouched for 24 hours is
+removed at the next upload or backend start.
 
 ## iOS App
 

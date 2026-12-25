@@ -131,7 +131,8 @@ class ObjectUploadTests(unittest.IsolatedAsyncioTestCase):
                          scope_mode="auto_roi",use_masks=False,mask_profile="scene_geometry",
                          review_scope=False,object_preset="preview")
         arguments.update(options)
-        result = await self.main.upload_scan(background,UploadFile(file=BytesIO(b"upload fixture")),**arguments)
+        result = await self.main.upload_scan(background,UploadFile(file=BytesIO(b"upload fixture")),
+                                             self.main.scan_options(**arguments))
         return result,background
 
     async def test_object_preset_queues_complete_pipeline_without_manual_review_flags(self):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
 import os
@@ -14,8 +14,8 @@ from urllib.parse import quote
 import uuid
 from time import monotonic, perf_counter, sleep
 
-from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -75,6 +75,7 @@ from app.reconstruction_region_application import (
     verify_point_cloud_in_region,
     write_openmvs_roi_file,
 )
+from app.resumable_upload import ResumableUploadError, ResumableUploads
 from app.scan_package import validate_and_report_scan
 from app.scan_metadata import load_scan_metadata
 from app.scan_validator import (
@@ -106,6 +107,7 @@ from app.retro_style import RetroStyle, TRIANGLE_BUDGETS
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    recover_uploads()
     queued = queued_object_jobs()
     reconcile_interrupted_jobs(
         jobs,
@@ -133,6 +135,8 @@ for directory in [INCOMING_DIR, PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR, JOBS_
     directory.mkdir(parents=True, exist_ok=True)
 
 jobs = JobStore(JOBS_DIR)
+# Inside incoming, so a finished upload is moved there without copying.
+uploads = ResumableUploads(INCOMING_DIR / "resumable")
 
 # "one_box" sends every Object upload through the one-box flow, including
 # uploads from phone builds that still request the older review steps.
@@ -170,10 +174,23 @@ def list_scan_jobs(limit: int = Query(50, ge=1, le=200)) -> list[JobRecord]:
     return jobs.list(limit=limit)
 
 
-@app.post("/scans", response_model=JobRecord)
-async def upload_scan(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
+@dataclass(frozen=True)
+class ScanOptions:
+    """Checked processing choices for one uploaded scan."""
+
+    run_reconstruction: bool
+    run_dense: bool
+    run_openmvs: bool
+    scope_mode: OpenMVSScopeMode
+    use_masks: bool
+    mask_profile: MaskProfileName
+    review_scope: bool
+    object_preset: ObjectPresetName | None
+    export_style: Literal["standard", "retro"]
+    retro_triangles: int
+
+
+def scan_options(
     run_reconstruction: bool = Query(False),
     run_dense: bool = Query(False),
     run_openmvs: bool = Query(False),
@@ -184,8 +201,8 @@ async def upload_scan(
     object_preset: Annotated[ObjectPresetName | None, Query()] = None,
     export_style: Annotated[Literal["standard", "retro"], Query()] = "standard",
     retro_triangles: Annotated[int, Query(ge=500, le=2000)] = 500,
-) -> JobRecord:
-    """Upload a scan package and optionally run reconstruction in the background."""
+) -> ScanOptions:
+    """Read and check the options every way of uploading a scan accepts."""
     if type(retro_triangles) is not int or retro_triangles not in TRIANGLE_BUDGETS:
         raise HTTPException(status_code=400, detail="Retro triangle budget must be 500, 1000 or 2000.")
     if export_style == "retro" and object_preset is None:
@@ -205,13 +222,35 @@ async def upload_scan(
             status_code=400,
             detail="Scope review requires dense and OpenMVS reconstruction.",
         )
-    scan_id = str(uuid.uuid4())
+    return ScanOptions(
+        run_reconstruction, run_dense, run_openmvs, scope_mode, use_masks, mask_profile,
+        review_scope, object_preset, export_style, retro_triangles,
+    )
+
+
+@app.post("/scans", response_model=JobRecord)
+async def upload_scan(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    options: ScanOptions = Depends(scan_options),
+) -> JobRecord:
+    """Upload a scan package and optionally run reconstruction in the background."""
+    return await accept_scan(str(uuid.uuid4()), file, options, background_tasks)
+
+
+async def accept_scan(
+    scan_id: str,
+    source: UploadFile | Path,
+    options: ScanOptions,
+    background_tasks: BackgroundTasks,
+) -> JobRecord:
+    """Create the job for one received package, store its ZIP and start the work."""
     jobs.create(scan_id)
     incoming_zip = INCOMING_DIR / f"{scan_id}.zip"
 
     try:
         await store_job_upload(
-            file,
+            source,
             incoming_zip,
             scan_id=scan_id,
             jobs=jobs,
@@ -222,20 +261,20 @@ async def upload_scan(
             detail="Unable to store uploaded scan package",
         ) from error
 
-    if run_reconstruction:
+    if options.run_reconstruction:
         background_tasks.add_task(
             process_scan,
             scan_id,
             incoming_zip,
-            run_dense,
-            run_openmvs,
-            scope_mode,
-            use_masks,
-            review_scope,
-            mask_profile,
-            object_preset,
-            export_style=export_style,
-            retro_triangles=retro_triangles,
+            options.run_dense,
+            options.run_openmvs,
+            options.scope_mode,
+            options.use_masks,
+            options.review_scope,
+            options.mask_profile,
+            options.object_preset,
+            export_style=options.export_style,
+            retro_triangles=options.retro_triangles,
         )
         return jobs.update(
             scan_id,
@@ -245,6 +284,82 @@ async def upload_scan(
         )
 
     return await run_in_threadpool(validate_uploaded_scan, scan_id, incoming_zip)
+
+
+@app.exception_handler(ResumableUploadError)
+async def resumable_upload_refused(_: Request, error: ResumableUploadError) -> JSONResponse:
+    # Browsers silently repeat a request whose reused connection dropped. Closing
+    # stops them sending the rest of a body that has already been refused.
+    return JSONResponse({"detail": str(error)}, status_code=error.status_code,
+                        headers={"Connection": "close"})
+
+
+@app.post("/uploads")
+async def begin_upload(
+    size: int = Query(ge=1),
+    options: ScanOptions = Depends(scan_options),
+) -> dict[str, object]:
+    """Open a resumable upload of one scan package with the options of POST /scans."""
+    return {"upload_id": uploads.begin(size, asdict(options)), "offset": 0}
+
+
+@app.post("/uploads/{upload_id}/resume")
+async def resume_upload(upload_id: uuid.UUID) -> dict[str, int]:
+    """Take over from a lost connection and return the byte to continue from."""
+    return {"offset": await uploads.resume(str(upload_id))}
+
+
+@app.patch("/uploads/{upload_id}")
+async def append_to_upload(
+    upload_id: uuid.UUID, request: Request, offset: int = Query(ge=0)
+) -> dict[str, int]:
+    """Append the raw request body at ``offset``, straight to disk."""
+    declared = request.headers.get("content-length")
+    return {"offset": await uploads.append(
+        str(upload_id), offset, request.stream(),
+        content_length=int(declared) if declared is not None else None,
+    )}
+
+
+@app.post("/uploads/{upload_id}/finish", response_model=JobRecord)
+async def finish_upload(upload_id: uuid.UUID, background_tasks: BackgroundTasks) -> JobRecord:
+    """Turn a complete upload into a scan job; repeating the request is harmless."""
+    scan_id = str(upload_id)
+    try:
+        # The scan keeps the upload's id, so a client that missed the first
+        # answer gets the same job instead of a second one.
+        return jobs.read(scan_id)
+    except KeyError:
+        upload = uploads.completed(scan_id)
+    record = await accept_scan(scan_id, upload.path, ScanOptions(**upload.options), background_tasks)
+    uploads.discard(scan_id)
+    return record
+
+
+@app.delete("/uploads/{upload_id}")
+async def cancel_upload(upload_id: uuid.UUID) -> dict[str, str]:
+    """Forget an unfinished upload and free its disk space."""
+    try:
+        jobs.read(str(upload_id))
+    except KeyError:
+        await uploads.cancel(str(upload_id))
+        return {"deleted": str(upload_id)}
+    raise HTTPException(status_code=409, detail="This upload is already a scan.")
+
+
+def recover_uploads() -> None:
+    """Drop upload leftovers at startup, before interrupted jobs are reconciled."""
+    for upload_id in uploads.remove_abandoned():
+        try:
+            record = jobs.read(upload_id)
+        except KeyError:
+            continue
+        if record.status == "received":
+            # Stopped before the ZIP was moved: undo, so the client can finish again.
+            (INCOMING_DIR / f"{upload_id}.zip").unlink(missing_ok=True)
+            jobs.delete(upload_id)
+        else:
+            uploads.discard(upload_id)
 
 
 def validate_uploaded_scan(scan_id: str, incoming_zip: Path) -> JobRecord:

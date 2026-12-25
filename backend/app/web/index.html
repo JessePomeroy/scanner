@@ -96,7 +96,7 @@ const view = document.getElementById("view");
 const homeLink = document.getElementById("home-link");
 let timer = null;          // polling for the current screen
 let shown = null;          // which screen is drawn, so polling does not redraw it
-let uploading = null;      // {percent, error} while a ZIP is being sent
+let uploading = null;      // {file, percent, waiting, error} while a ZIP is being sent
 let lastPercent = 3;       // progress bar position on the working screen
 let homeKey = null;        // what the home screen last drew
 
@@ -174,7 +174,7 @@ async function home() {
   if (!atHome()) return;
   // Redraw only when something changed, so focus and screen readers are left alone.
   const key = JSON.stringify([jobs.map((job) => [job.scan_id, job.status, job.stage, job.image_count]),
-                              problem, uploading && [uploading.error, Boolean(uploading)]]);
+                              problem, uploading && [uploading.error, uploading.waiting]]);
   const working = jobs.some((job) => (job.status === "received" || job.status === "processing")
     && !["awaiting_box", "awaiting_masks", "awaiting_scope"].includes(job.stage));
   if (shown === "home" && key === homeKey) {
@@ -216,49 +216,114 @@ async function home() {
 }
 
 function uploadCard() {
+  const cancel = el("button", {onclick: cancelUpload}, "Cancel");
   if (uploading.error) {
     return el("div", {class: "card"}, el("h2", {}, "The upload did not finish"),
       el("p", {class: "error"}, uploading.error),
-      el("button", {onclick: () => { uploading = null; home(); }}, "Try again"));
+      uploading.file ? el("div", {class: "row"}, el("button", {class: "primary", onclick: sendUpload}, "Try again"), cancel)
+        : el("button", {onclick: cancelUpload}, "Try again"));
   }
-  return el("div", {class: "card"}, el("h2", {}, "Sending the scan"),
+  return el("div", {class: "card"}, el("h2", {}, uploading.waiting ? "Trying to reach the computer" : "Sending the scan"),
     el("div", {class: "bar"}, el("i", {id: "upload-bar", style: `width:${uploading.percent}%`})),
-    el("p", {class: "muted small", id: "upload-text"}, `${uploading.percent}%`));
+    el("p", {class: "muted small", id: "upload-text"}, uploadText()),
+    uploading.waiting ? el("p", {class: "muted small"}, "Keep this page open. The upload will carry on from where it stopped.") : null,
+    cancel);
 }
+
+const uploadText = () => uploading.percent < 100 ? `${uploading.percent}%` : "Saving on the computer";
 
 function upload(file) {
   if (!/\.zip$/i.test(file.name)) {
     uploading = {percent: 0, error: "That is not a ZIP file. Share the scan from the Scanner app's Scans tab."};
     return refreshHome();
   }
-  uploading = {percent: 0, error: null};
-  const form = new FormData();
-  form.append("file", file);
-  const request = new XMLHttpRequest();
-  request.open("POST", "/scans?run_reconstruction=true&object_preset=preview");
-  request.upload.onprogress = (event) => {
-    if (!event.lengthComputable) return;
-    uploading.percent = Math.round(event.loaded / event.total * 100);
-    const bar = document.getElementById("upload-bar");
-    const text = document.getElementById("upload-text");
-    if (bar) bar.style.width = `${uploading.percent}%`;
-    if (text) text.textContent = uploading.percent < 100 ? `${uploading.percent}%` : "Saving on the computer";
+  uploading = {file, id: null, sent: false, percent: 0, waiting: false, error: null, request: null};
+  sendUpload();
+}
+
+function cancelUpload() {
+  const {id, request} = uploading;
+  uploading = null;
+  if (request) request.abort();
+  if (id) fetch(`/uploads/${id}`, {method: "DELETE"}).catch(() => {});
+  refreshHome();
+}
+
+// Send the file, continuing after dropped connections and backend restarts from
+// the last byte the computer stored. Only a refusal or Cancel ends it.
+async function sendUpload() {
+  const mine = uploading;
+  const post = async (path, seconds) => {
+    const answer = await api(path, {method: "POST", signal: AbortSignal.timeout(seconds * 1000)});
+    if (uploading !== mine) throw new Error("Cancelled");
+    return answer;
   };
-  request.onerror = () => { uploading.error = "The connection to the computer was lost."; refreshHome(); };
-  request.onload = () => {
-    let body = null;
-    try { body = JSON.parse(request.responseText); } catch (_) {}
-    if (request.status === 200 && body && body.scan_id) {
+  let failures = 0;
+  mine.error = null;
+  refreshHome();
+  while (uploading === mine) {
+    try {
+      if (!mine.sent) {
+        let offset = 0;
+        if (mine.id) offset = (await post(`/uploads/${mine.id}/resume`, 20)).offset;
+        else mine.id = (await post(`/uploads?size=${mine.file.size}&run_reconstruction=true&object_preset=preview`, 20)).upload_id;
+        if (mine.waiting) { mine.waiting = false; refreshHome(); }
+        if (offset < mine.file.size) await sendFrom(mine, offset, () => { failures = 0; });
+        mine.sent = true;
+      }
+      const job = await post(`/uploads/${mine.id}/finish`, 120);
       uploading = null;
       // Follow the upload only if the person is still waiting on the home screen.
-      if (atHome()) location.hash = `#/scan/${body.scan_id}`;
-    } else {
-      uploading.error = (body && typeof body.detail === "string") ? body.detail : `The computer refused the upload (${request.status}).`;
+      if (atHome()) location.hash = `#/scan/${job.scan_id}`;
+      return;
+    } catch (error) {
+      if (uploading !== mine) return;
+      if (error.status === 404 && mine.id) {
+        // The computer no longer has the partial file: start it again.
+        mine.id = null;
+        mine.sent = false;
+      } else if (error.status === 409) {
+        mine.sent = false;
+      } else if (error.status && ![502, 503, 504].includes(error.status)) {
+        mine.error = error.message;
+        return refreshHome();
+      }
+      mine.waiting = true;
       refreshHome();
+      await new Promise((done) => setTimeout(done, Math.min(1000 * 2 ** failures++, 10000)));
     }
-  };
-  request.send(form);
-  refreshHome();
+  }
+}
+
+function sendFrom(mine, offset, onprogress) {
+  return new Promise((done, failed) => {
+    const request = mine.request = new XMLHttpRequest();
+    let stalled = null;
+    // A connection can go silent without closing; no movement for 30 s counts as lost.
+    const watch = () => { clearTimeout(stalled); stalled = setTimeout(() => request.abort(), 30000); };
+    request.open("PATCH", `/uploads/${mine.id}?offset=${offset}`);
+    request.upload.onprogress = (event) => {
+      watch();
+      if (event.loaded) onprogress();
+      mine.percent = Math.round((offset + event.loaded) / mine.file.size * 100);
+      if (uploading !== mine) return;
+      const bar = document.getElementById("upload-bar");
+      const text = document.getElementById("upload-text");
+      if (bar) bar.style.width = `${mine.percent}%`;
+      if (text) text.textContent = uploadText();
+    };
+    request.onloadend = () => {
+      clearTimeout(stalled);
+      let body = null;
+      try { body = JSON.parse(request.responseText); } catch (_) {}
+      if (request.status === 200 && body && body.offset === mine.file.size) return done();
+      const error = new Error(body && typeof body.detail === "string" ? body.detail : `The computer refused the upload (${request.status}).`);
+      if (request.status !== 200) error.status = request.status;
+      failed(error);
+    };
+    watch();
+    request.send(mine.file.slice(offset));
+  });
 }
 
 // Upload events can arrive while another screen is showing; only home redraws.
