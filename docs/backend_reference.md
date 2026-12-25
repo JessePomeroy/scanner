@@ -526,6 +526,13 @@ manifest-published outputs, and never exposes raw server paths as download
 instructions. File responses stream from the already-authorized no-follow file
 descriptor rather than reopening a validated pathname.
 
+Interrupted downloads can resume. File responses carry `Content-Length` and an
+`ETag` that changes whenever the file is replaced or rewritten, and a single
+`Range` is answered with `206`. Send the first response's `ETag` back as
+`If-Range`, as browsers do, so a file that changed in between restarts from the
+beginning. `curl -C -` alone does not send it; for a file that may have changed
+use `curl -C - -H 'If-Range: "<etag>"' ...`.
+
 For a textured backend result, download `textured_bundle` (`textured_mesh.zip`)
 instead of sharing the OBJ alone. The ZIP contains the OBJ, its referenced MTL
 and texture images, and available `texture_quality.json` evidence. It preserves
