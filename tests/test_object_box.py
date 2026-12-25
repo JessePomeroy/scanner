@@ -18,7 +18,8 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
-from app.heavy_work import HeavyWorkBusy, HeavyWorkUnavailable
+from app.heavy_work import HeavyWorkBusy, HeavyWorkUnavailable, reserve_heavy_work
+from app.job_line import JobLine
 from app.jobs import JobStore
 from app.mask_authoring import load_mask_authoring_plan, single_box_selection
 from app.object_box import (
@@ -34,7 +35,7 @@ from app.object_box import (
 )
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import validate_and_report_scan
-from heavy_work_fixture import isolated_heavy_work
+from heavy_work_fixture import finish_object_jobs, isolated_heavy_work
 from test_sam2_generator import single_box_scan
 
 
@@ -242,6 +243,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         self.jobs = JobStore(self.root / "jobs")
         self.enterContext(patch.object(main, "jobs", self.jobs))
         self.enterContext(patch.object(main, "ADMISSION_POLL_SECONDS", 0))
+        self.enterContext(patch.object(main, "job_line", JobLine()))
 
     def archive(self, scan_id="phone-job", **options):
         source = self.root / f"source-{scan_id}/capture"
@@ -265,6 +267,13 @@ class ObjectBoxAPITests(unittest.TestCase):
         background = BackgroundTasks()
         body = {"frame_id": 1, "box": [0.2, 0.2, 0.8, 0.8], **payload}
         return self.main.start_object_from_box(scan_id, background, body), background
+
+    def run_job(self, background):
+        """Do what the server does after its reply, then wait for the job's own thread."""
+        task, = background.tasks
+        thread = task.func(*task.args)
+        thread.join(20)
+        self.assertFalse(thread.is_alive())
 
     def test_upload_without_a_box_pauses_without_taking_the_heavy_work_admission(self):
         with patch.object(self.main, "reserve_heavy_work", side_effect=AssertionError("admission")):
@@ -301,7 +310,7 @@ class ObjectBoxAPITests(unittest.TestCase):
             return {}
 
         with patch.object(self.main, "reconstruct_object", side_effect=reconstructed):
-            background.tasks[0].func(*background.tasks[0].args)
+            self.run_job(background)
         job = self.jobs.read("phone-job")
         self.assertEqual(job.status, "complete", job.message)
         self.assertEqual((seen["preset"], seen["retro"].triangle_budget, seen["scope"]), ("detail", 1000, None))
@@ -384,6 +393,7 @@ class ObjectBoxAPITests(unittest.TestCase):
 
         with patch.object(self.main, "reconstruct_object", side_effect=reconstructed):
             self.main.process_scan("phone-job", archive, True, True, object_preset="preview")
+            finish_object_jobs()
         self.assertEqual(self.jobs.read("phone-job").status, "complete", self.jobs.read("phone-job").message)
         self.assertEqual(seen, {"scope": None})
         scan = self.main.COMPLETED_DIR / "phone-job/capture"
@@ -407,7 +417,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         self.assertEqual(self.jobs.read("phone-job").stage, "awaiting_box")
         _, background = self.start()
         with patch.object(self.main, "reconstruct_object", return_value={}):
-            background.tasks[0].func(*background.tasks[0].args)
+            self.run_job(background)
         self.assertEqual(self.jobs.read("phone-job").status, "complete", self.jobs.read("phone-job").message)
         scan = self.main.COMPLETED_DIR / "phone-job/capture"
         self.assertEqual(json.loads((scan / "superseded/mask_authoring.json").read_text()), older_draft(scan))
@@ -452,7 +462,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         with patch.object(self.main, "reserve_heavy_work", side_effect=busy_twice), \
                 patch.object(self.jobs, "update", side_effect=record), \
                 patch.object(self.main, "reconstruct_object", return_value={}):
-            background.tasks[0].func(*background.tasks[0].args)
+            self.run_job(background)
         self.assertEqual(len(attempts), 3)
         waiting = [message for message in messages if message and message.startswith("Waiting")]
         self.assertEqual(waiting, ["Waiting to start automatically. Scanner is busy: another model."])
@@ -463,7 +473,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         _, background = self.start()
         with patch.object(self.main, "ADMISSION_WAIT_SECONDS", -1), \
                 patch.object(self.main, "reserve_heavy_work", side_effect=HeavyWorkBusy("Scanner is busy.")):
-            background.tasks[0].func(*background.tasks[0].args)
+            self.run_job(background)
         job = self.jobs.read("phone-job")
         self.assertEqual((job.status, job.message), ("failed", "Scanner is busy."))
         self.assertTrue((self.main.FAILED_DIR / "phone-job/capture/metadata/mask_authoring.json").is_file())
@@ -478,7 +488,7 @@ class ObjectBoxAPITests(unittest.TestCase):
             raise HeavyWorkUnavailable("Cannot inspect legacy Scanner workers: systemctl is unavailable.")
 
         with patch.object(self.main, "reserve_heavy_work", side_effect=unavailable):
-            background.tasks[0].func(*background.tasks[0].args)
+            self.run_job(background)
         job = self.jobs.read("phone-job")
         self.assertEqual((job.status, len(attempts)), ("failed", 1))
         self.assertIn("Cannot inspect", job.message)
@@ -612,6 +622,78 @@ class ObjectBoxAPITests(unittest.TestCase):
         self.assertEqual(order, ids)
         self.assertEqual(self.main.job_line._waiting, [])
 
+    def test_waiting_jobs_leave_the_request_threads_free(self):
+        import asyncio
+        from anyio.to_thread import current_default_thread_limiter
+        from fastapi import BackgroundTasks
+        ids = self.queue(4)
+        order = []
+        ahead = reserve_heavy_work("model ahead")
+        self.addCleanup(ahead.close)
+
+        async def serve():
+            current_default_thread_limiter().total_tokens = 1
+            for scan_id in ids:
+                background = BackgroundTasks()
+                background.add_task(self.main.start_object_job, scan_id, ObjectBoxOptions())
+                await background()
+            # One request thread for four waiting jobs, and it still answers.
+            return await asyncio.to_thread(self.main.get_scan_status, ids[0])
+
+        with patch.object(
+            self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
+        ):
+            job = asyncio.run(asyncio.wait_for(serve(), 10))
+            self.assertEqual((job.status, order), ("processing", []))
+            self.wait_for(lambda: len(self.main.job_line._waiting) == 4)
+            ahead.close()
+            self.wait_for(lambda: len(order) == 4)
+        self.assertEqual(order, ids)
+
+    def test_stopping_ends_the_running_job_and_keeps_the_waiting_one_queued(self):
+        import asyncio
+        import signal
+        ids = self.queue(2)
+        started, killed = Event(), Event()
+        order, server = [], []
+
+        def running(scan_id, options):
+            order.append(scan_id)
+            started.set()
+            killed.wait(20)  # the native tool, ended by the same signal
+            order.append("ended")
+
+        async def serve():
+            async with self.main.lifespan(self.main.app):
+                await asyncio.to_thread(started.wait, 20)
+                os.kill(os.getpid(), signal.SIGTERM)
+                await asyncio.sleep(0)
+                killed.set()
+                await asyncio.sleep(0.3)  # the server is still closing connections
+            # Shutdown waited for the running job to record its end.
+            self.assertEqual(order, [ids[0], "ended"])
+
+        previous = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+        self.addCleanup(lambda: [signal.signal(*pair) for pair in previous.items()])
+        signal.signal(signal.SIGTERM, lambda number, frame: server.append(number))
+        with patch.object(self.main, "_run_object_job", side_effect=running):
+            asyncio.run(serve())
+            self.wait_for(lambda: not self.main.job_line._waiting)
+        self.assertEqual(server, [signal.SIGTERM])
+        self.assertEqual(order, [ids[0], "ended"])
+        self.assertIn(ids[1], self.main.queued_object_jobs())
+
+    def test_stop_does_not_wait_forever_for_a_running_job(self):
+        import asyncio
+
+        async def serve():
+            async with self.main.lifespan(self.main.app):
+                self.assertTrue(self.main.job_line.running.acquire(blocking=False))
+
+        with patch.object(self.main, "STOP_GRACE_SECONDS", 0.1):
+            asyncio.run(asyncio.wait_for(serve(), 10))
+        self.main.job_line.running.release()
+
     def test_job_queued_behind_another_resumes_after_a_backend_restart(self):
         from app.job_recovery import reconcile_interrupted_jobs
         self.paused(capture_outline=True)
@@ -640,14 +722,14 @@ class ObjectBoxAPITests(unittest.TestCase):
     def test_interrupted_running_job_is_not_mistaken_for_a_queued_one(self):
         from app.job_recovery import reconcile_interrupted_jobs
         self.paused()
-        _, background = self.start()
+        self.start()
 
         def interrupted(package, preset, **kwargs):
             raise KeyboardInterrupt
 
         with patch.object(self.main, "reconstruct_object", side_effect=interrupted), \
                 self.assertRaises(KeyboardInterrupt):
-            background.tasks[0].func(*background.tasks[0].args)
+            self.main.run_object_job("phone-job", ObjectBoxOptions())
         self.assertEqual(self.main.queued_object_jobs(), {})
         recovered, = reconcile_interrupted_jobs(
             self.jobs, processing_dir=self.main.PROCESSING_DIR,
@@ -679,7 +761,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         from app.object_box import clear_object_box_checkpoint
         self.assertTrue(clear_object_box_checkpoint(self.main.PROCESSING_DIR / "phone-job/capture"))
         with patch.object(self.main, "reconstruct_object") as reconstruct:
-            background.tasks[0].func(*background.tasks[0].args)
+            self.run_job(background)
         reconstruct.assert_not_called()
         self.assertEqual(self.jobs.read("phone-job").stage, "reconstructing")
 

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from unittest.mock import patch
 
 
@@ -24,3 +25,11 @@ def isolated_heavy_work():
                     module = importlib.import_module(name)
                     stack.enter_context(patch.object(module, 'check_legacy_workers'))
                 yield
+
+
+def finish_object_jobs():
+    """Wait for the jobs the backend started on their own threads."""
+    for thread in threading.enumerate():
+        if thread.name.startswith('object-job-'):
+            thread.join(20)
+            assert not thread.is_alive(), thread.name

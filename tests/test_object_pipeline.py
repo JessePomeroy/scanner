@@ -23,7 +23,7 @@ from app.openmvs_runner import OpenMVSConfig, build_openmvs_commands
 from app.sam2_generator import Sam2Runtime
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import validate_and_report_scan
-from heavy_work_fixture import isolated_heavy_work
+from heavy_work_fixture import finish_object_jobs, isolated_heavy_work
 from test_sam2_generator import fake_worker, single_box_scan
 
 
@@ -234,6 +234,7 @@ class ObjectUploadTests(unittest.IsolatedAsyncioTestCase):
         original = archive.read_bytes()
         with patch.object(self.main,"reconstruct_object",side_effect=RuntimeError("SAM2 failed safely")):
             self.main.process_scan("object-api",archive,True,True,object_preset="preview")
+            finish_object_jobs()
         job = self.jobs.read("object-api")
         self.assertEqual(job.status,"failed")
         self.assertIn("SAM2 failed safely",job.message)
@@ -251,6 +252,7 @@ class ObjectUploadTests(unittest.IsolatedAsyncioTestCase):
             return {"textured_mesh":str(mesh)}
         with patch.object(self.main,"reconstruct_object",side_effect=reconstructed):
             self.main.process_scan("object-api",archive,True,True,object_preset="preview")
+            finish_object_jobs()
         job = self.jobs.read("object-api")
         self.assertEqual(job.status,"complete",job.message)
         self.assertFalse((self.main.PROCESSING_DIR/"object-api").exists())

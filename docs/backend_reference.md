@@ -312,14 +312,17 @@ Then enter `http://<workstation-lan-ip>:8000` in the app's `Jobs` tab. The
 backend currently has no authentication, so do not expose this listener to the
 public internet or an untrusted network.
 
-Updated API, reconstruction CLI, and desktop workers share one fail-fast heavy-job
-admission lock per OS user. One-box Object jobs wait for it and start by
-themselves, in the order their boxes were submitted, including after a backend
-restart. In the older review flow a busy initial reconstruction fails with a
-clear message, and a busy reviewed continuation stays at its checkpoint for
-manual retry. Native workers inherit the lock so a surviving
-child still excludes competing jobs if its Python supervisor exits. Existing
-desktop memory limits remain separate: this guard cannot limit another app's RAM.
+Updated API, reconstruction CLI, and desktop workers share one fail-fast
+heavy-job admission lock per OS user. One-box Object jobs wait for it and start
+by themselves, in the order their boxes were submitted, including after a
+backend restart. Any number can wait: each has its own thread, so the API keeps
+answering. Stopping the backend ends the running job, which is then recorded as
+failed, and leaves the waiting ones queued for the next start. In the older
+review flow a busy initial reconstruction fails with a clear message, and a busy
+reviewed continuation stays at its checkpoint for manual retry. Native workers
+inherit the lock so a surviving child still excludes competing jobs if its
+Python supervisor exits. Existing desktop memory limits remain separate: this
+guard cannot limit another app's RAM.
 
 The persistent lock is `~/.local/state/scanner/heavy-work.lock`; do not delete it
 to clear a busy status. `SCANNER_HEAVY_LOCK` is for tests or explicitly coordinated

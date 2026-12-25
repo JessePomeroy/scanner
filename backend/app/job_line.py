@@ -7,6 +7,7 @@ from each job's queued checkpoint, so a restarted backend rebuilds the same line
 from __future__ import annotations
 
 from bisect import insort
+from threading import Lock
 from time import monotonic
 
 from app.heavy_work import admission_freed
@@ -18,6 +19,11 @@ Turn = tuple[int, str]
 class JobLine:
     def __init__(self) -> None:
         self._waiting: list[Turn] = []
+        # Set once the backend is stopping. Jobs still in line then stay queued on
+        # disk for the next start. A plain flag, so a signal handler can set it.
+        self.closed = False
+        # Held while a job runs, so a stopping backend can wait for it to end.
+        self.running = Lock()
 
     def join(self, turn: Turn) -> None:
         with admission_freed:
