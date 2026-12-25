@@ -129,11 +129,22 @@ class PointCloudPreviewServingTests(unittest.TestCase):
 
     def download(self, relative_path):
         import asyncio
+        path = f"/scans/scan-1/files/{relative_path}"
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "method": "GET", "path": path, "raw_path": path.encode(),
+                 "query_string": b"", "headers": [], "scheme": "http", "server": ("test", 80)}
+        messages = []
 
-        async def read():
-            response = self.main.download_scan_file("scan-1", relative_path)
-            return b"".join([chunk async for chunk in response.body_iterator])
-        return asyncio.run(read())
+        async def receive():
+            if not messages:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.Event().wait()  # The client stays connected.
+
+        async def send(message):
+            messages.append(message)
+
+        asyncio.run(self.main.app(scope, receive, send))
+        self.assertEqual(messages[0]["status"], 200)
+        return b"".join(message.get("body", b"") for message in messages[1:])
 
     def test_older_finished_scan_gets_a_preview_and_keeps_the_full_cloud(self):
         original = openmvs_cloud(50)
