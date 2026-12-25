@@ -140,6 +140,9 @@ class ObjectPipelineInputTests(unittest.TestCase):
         self.assertTrue(all(environment is None for environment in environments.values()), environments.keys())
         recorded = {command["phase"]: command.get("environment") for command in steps["automatic_object"]["commands"]}
         self.assertEqual(recorded.pop("mapping"), MAPPING_ENVIRONMENT)
+        mapper, = (command["argv"] for command in steps["automatic_object"]["commands"] if command["phase"] == "mapping")
+        for option in ("frames", "points"):
+            self.assertEqual(mapper[mapper.index(f"--Mapper.ba_global_{option}_ratio")+1], "2.0")
         self.assertFalse(any(recorded.values()), recorded)
         self.assertIn("textured_mesh",outputs)
 
