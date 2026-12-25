@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 from importlib.metadata import distribution
+import io
 import json
 from pathlib import Path
 import sys
@@ -16,11 +19,43 @@ import numpy as np
 from PIL import Image
 
 from app.mask_authoring import load_mask_authoring_plan
+from app.mask_processor import photo_worker_count
 from app.sam2_generator import (
     SAM2_CHECKPOINT_SHA256, SAM2_MODEL_CONFIG, SAM2_SOURCE_COMMIT,
     validate_sam2_inputs, verify_checkpoint,
 )
-from app.scan_metadata import load_scan_metadata
+from app.scan_metadata import FrameMetadata, load_scan_metadata
+
+
+SAM2_IMAGE_SIZE = 1024
+
+
+def prepare_photo(
+    source: Path, frame: FrameMetadata, canvas: tuple[int, int],
+) -> tuple[str, tuple[int, int, int, int], np.ndarray]:
+    """Return a photo's SHA256, its letterbox placement and its SAM2 input pixels."""
+    with source.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    with Image.open(source) as image:
+        if image.size != frame.resolution:
+            raise ValueError("Capture image does not match its declared dimensions")
+        width, height = image.size
+        factor = min(canvas[0]/width, canvas[1]/height)
+        resized = max(1, round(width*factor)), max(1, round(height*factor))
+        left, top = (canvas[0]-resized[0])//2, (canvas[1]-resized[1])//2
+        proxy = Image.new("RGB", canvas)
+        proxy.paste(image.convert("RGB").resize(resized, Image.Resampling.LANCZOS), (left,top))
+    # SAM2 normally reads JPEG files. Keep that round trip so masks do not change.
+    buffer = io.BytesIO()
+    proxy.save(buffer, format="JPEG", quality=95, subsampling=0)
+    with Image.open(buffer) as decoded:
+        pixels = np.array(decoded.convert("RGB").resize((SAM2_IMAGE_SIZE, SAM2_IMAGE_SIZE)))
+    return digest, (left, top, *resized), pixels
+
+
+def write_mask(output: Path, mask: np.ndarray) -> None:
+    with output.open("xb") as file:
+        Image.fromarray(mask).save(file, format="PNG")
 
 
 def main() -> None:
@@ -30,6 +65,15 @@ def main() -> None:
     parser.add_argument("--mask-dir", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     args = parser.parse_args()
+    with ThreadPoolExecutor(photo_worker_count()) as pool:
+        try:
+            generate_masks(args, pool)
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
+def generate_masks(args: argparse.Namespace, pool: ThreadPoolExecutor) -> None:
     verify_checkpoint(args.checkpoint)
     metadata = load_scan_metadata(args.scan_root / "metadata")
     plan = load_mask_authoring_plan(args.scan_root / "metadata", metadata.frames)
@@ -39,31 +83,15 @@ def main() -> None:
     if any(args.mask_dir.iterdir()):
         raise ValueError("SAM2 mask output must be an empty private directory")
     started = time.perf_counter()
-    proxy_dir = args.work_dir / "frames"
-    proxy_dir.mkdir(exist_ok=False)
     first_width, first_height = metadata.frames[0].resolution
     scale = 1024 / max(first_width, first_height)
     canvas = max(1, round(first_width*scale)), max(1, round(first_height*scale))
-    transforms: list[tuple[int, int, int, int]] = []
-    source_hashes = []
-    for index, frame in enumerate(metadata.frames):
-        source = args.scan_root / frame.image
-        with source.open("rb") as file:
-            source_hashes.append(hashlib.file_digest(file, "sha256").hexdigest())
-        with Image.open(source) as image:
-            if image.size != frame.resolution:
-                raise ValueError("Capture image does not match its declared dimensions")
-            width, height = image.size
-            factor = min(canvas[0]/width, canvas[1]/height)
-            resized = max(1, round(width*factor)), max(1, round(height*factor))
-            left, top = (canvas[0]-resized[0])//2, (canvas[1]-resized[1])//2
-            proxy = Image.new("RGB", canvas)
-            proxy.paste(image.convert("RGB").resize(resized, Image.Resampling.LANCZOS), (left,top))
-        proxy.save(proxy_dir / f"{index:06d}.jpg", quality=95, subsampling=0)
-        transforms.append((left,top,*resized))
+    # Photos are prepared while torch and the model load.
+    preparing = [pool.submit(prepare_photo, args.scan_root / frame.image, frame, canvas) for frame in metadata.frames]
     # Heavy dependencies live only in this short-lived process and are unloaded before COLMAP/OpenMVS.
     import torch
     import torch.nn.functional as functional
+    from sam2 import sam2_video_predictor
     from sam2.build_sam import build_sam2_video_predictor
     install = json.loads(distribution("SAM-2").read_text("direct_url.json") or "{}")
     if install.get("vcs_info", {}).get("commit_id") != SAM2_SOURCE_COMMIT:
@@ -75,10 +103,33 @@ def main() -> None:
     torch.set_num_threads(4)
     precision = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     outputs: set[int] = set()
+    writes: deque[Future[None]] = deque()
     with torch.inference_mode(), torch.autocast("cuda", dtype=precision):
         predictor = build_sam2_video_predictor(SAM2_MODEL_CONFIG, str(args.checkpoint), device="cuda")
         predictor.fill_hole_area = 0
-        state = predictor.init_state(str(proxy_dir), offload_video_to_cpu=True, offload_state_to_cpu=True)
+        if predictor.image_size != SAM2_IMAGE_SIZE:
+            raise RuntimeError("SAM2 model input size is not the pinned size")
+        # In capture order, so a bad photo is reported before tracking starts and is always the same one.
+        prepared = [photo.result() for photo in preparing]
+        source_hashes = [digest for digest, _, _ in prepared]
+        transforms = [transform for _, transform, _ in prepared]
+
+        mean = torch.tensor((0.485, 0.456, 0.406), device="cuda")[:, None, None]
+        std = torch.tensor((0.229, 0.224, 0.225), device="cuda")[:, None, None]
+
+        class PreparedFrames:
+            """Same normalized pixels SAM2's own JPEG loader gives, one frame at a time."""
+
+            def __len__(self) -> int:
+                return len(prepared)
+
+            def __getitem__(self, index: int) -> torch.Tensor:
+                pixels = torch.from_numpy(prepared[index][2]).to("cuda").permute(2, 0, 1)
+                return ((pixels.double() / 255.0).float() - mean) / std
+
+        # The pinned SAM2 source has no public way to pass frames already in memory.
+        sam2_video_predictor.load_video_frames = lambda **_: (PreparedFrames(), canvas[1], canvas[0])
+        state = predictor.init_state("", offload_video_to_cpu=True, offload_state_to_cpu=True)
         if (state["video_width"], state["video_height"]) != canvas or state["num_frames"] != len(metadata.frames):
             raise RuntimeError("SAM2 loaded inconsistent proxy geometry")
         left, top, width, height = transforms[seed]
@@ -100,12 +151,16 @@ def main() -> None:
                 mask = functional.interpolate(cropped, size=(frame.resolution[1],frame.resolution[0]),
                                               mode="bilinear", align_corners=False)[0,0] > 0
                 output = args.mask_dir / (Path(frame.image).name + ".png")
-                with output.open("xb") as file:
-                    Image.fromarray(mask.cpu().numpy().astype(np.uint8)*255).save(file, format="PNG")
+                writes.append(pool.submit(write_mask, output, mask.cpu().numpy().astype(np.uint8)*255))
+                # Bound the full-size masks held in memory, and notice a failed write early.
+                if len(writes) > 2 * photo_worker_count():
+                    writes.popleft().result()
                 outputs.add(index)
                 if len(outputs) % 25 == 0 or len(outputs) == len(metadata.frames):
                     print(f"SAM2 generated {len(outputs)}/{len(metadata.frames)} masks", flush=True)
         torch.cuda.synchronize()
+    for write in writes:
+        write.result()
     if outputs != set(range(len(metadata.frames))):
         raise RuntimeError("SAM2 did not cover the full capture in both directions")
     result = {

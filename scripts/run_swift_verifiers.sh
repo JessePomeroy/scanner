@@ -41,6 +41,8 @@ check verify_mask_review_client -warnings-as-errors -parse-as-library \
   $app/ReconstructionJobClient.swift $app/MaskReviewClient.swift
 check verify_scene_coverage_tracker -warnings-as-errors -parse-as-library \
   $app/SceneCoverageTracker.swift
+check verify_scan_gallery_metadata -warnings-as-errors -parse-as-library \
+  $app/ScanMetadataModels.swift $app/ScanGalleryMetadata.swift
 
 if ((${#failed[@]})); then
   echo "Failed: ${failed[*]}" >&2
