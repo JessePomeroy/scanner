@@ -214,15 +214,7 @@ struct ScanGalleryView: View {
     }
 }
 
-struct ScanGalleryItem: Identifiable, Equatable {
-    let id: URL
-    let url: URL
-    let displayName: String
-    let createdAt: Date?
-    let fileSizeBytes: Int64?
-    let hasEditableFolder: Bool
-    let metadata: ScanGalleryMetadata
-
+extension ScanGalleryItem {
     var maskProfile: ReconstructionMaskProfile {
         metadata.usesForegroundAlignment ? .objectForeground : .sceneGeometry
     }
@@ -253,6 +245,7 @@ final class ScanGalleryStore: ObservableObject {
 
     private let scanRootDirectory: URL
     private let fileManager: FileManager
+    private var loader: ScanGalleryLoader
 
     init(
         scanRootDirectory: URL = ScanPackageWriter().rootDirectory,
@@ -260,10 +253,11 @@ final class ScanGalleryStore: ObservableObject {
     ) {
         self.scanRootDirectory = scanRootDirectory
         self.fileManager = fileManager
+        loader = ScanGalleryLoader(scanRootDirectory: scanRootDirectory, fileManager: fileManager)
     }
 
     func refresh() {
-        scans = loadScans()
+        scans = loader.load()
     }
 
     func deleteScans(at offsets: IndexSet) throws {
@@ -278,49 +272,6 @@ final class ScanGalleryStore: ObservableObject {
         for scan in selectedScans {
             try delete(scan)
         }
-    }
-
-    private func loadScans() -> [ScanGalleryItem] {
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: scanRootDirectory,
-            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
-        return urls
-            .filter { $0.pathExtension.lowercased() == "zip" }
-            .compactMap(makeGalleryItem)
-            .sorted { left, right in
-                (left.createdAt ?? .distantPast) > (right.createdAt ?? .distantPast)
-            }
-    }
-
-    private func makeGalleryItem(for url: URL) -> ScanGalleryItem? {
-        guard let values = try? url.resourceValues(
-            forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey]
-        ) else {
-            return nil
-        }
-
-        return ScanGalleryItem(
-            id: url,
-            url: url,
-            displayName: url.deletingPathExtension().lastPathComponent,
-            createdAt: values.creationDate ?? values.contentModificationDate,
-            fileSizeBytes: values.fileSize.map(Int64.init),
-            hasEditableFolder: editableFolderExists(for: url),
-            metadata: ScanGalleryMetadata.load(for: url)
-        )
-    }
-
-    private func editableFolderExists(for archiveURL: URL) -> Bool {
-        let directory = archiveURL.deletingPathExtension()
-        guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
-            return false
-        }
-        return values.isDirectory == true && values.isSymbolicLink != true
     }
 
     private func delete(_ scan: ScanGalleryItem) throws {

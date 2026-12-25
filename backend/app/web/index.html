@@ -397,6 +397,11 @@ async function boxScreen(job) {
   let box = null;
   let drag = null;
   let ready = false;       // the photo on screen is the one a box would be sent for
+  let way = 1;             // the direction last stepped, 1 or -1
+  let retry = null;
+  const ahead = new Map(); // photos fetched before they are asked for, by index
+  const beside = (delta) => (index + delta * stride + photos.length * stride) % photos.length;
+  const address = (at) => `/scans/${id}/photos/${photos[at].frame_id}?max_size=1280`;
 
   const saved = JSON.parse(localStorage.getItem("scanner-options") || "{}");
   const options = {preset: saved.preset === "detail" ? "detail" : "preview", retro: saved.retro === true,
@@ -415,12 +420,42 @@ async function boxScreen(job) {
     ready = false;
     drag = null;
     draw();
-    image.src = `/scans/${id}/photos/${photos[index].frame_id}?max_size=1280`;
+    clearTimeout(retry);
+    problem.hidden = true;
+    image.src = address(index);
+    // The photo being waited for gets the whole connection.
+    for (const [at, early] of ahead) {
+      if (at === index || early.complete) continue;
+      ahead.delete(at);
+      early.onerror = null;
+      early.src = "";
+    }
   }
-  image.addEventListener("load", () => { ready = true; problem.hidden = true; });
+  // Fetch the neighbours one at a time, only while the photo on screen is loaded.
+  // They only fill the browser's cache; what is on screen changes in load() alone.
+  function fetchAhead() {
+    if (!ready || !image.isConnected) return;
+    const wanted = [beside(way), beside(-way)].filter((at) => at !== index);
+    for (const at of ahead.keys()) if (!wanted.includes(at)) ahead.delete(at);
+    const at = wanted.find((next) => !ahead.has(next) || !ahead.get(next).complete);
+    if (at === undefined || ahead.has(at)) return;
+    const early = new Image();
+    ahead.set(at, early);
+    early.onload = fetchAhead;
+    early.onerror = () => ahead.delete(at);
+    early.src = address(at);
+  }
+  image.addEventListener("load", () => {
+    if (!image.complete) return;  // a late event from the photo before this one
+    ready = true;
+    problem.hidden = true;
+    fetchAhead();
+  });
   image.addEventListener("error", () => {
-    problem.textContent = "That photo could not be loaded. Pick another one.";
+    problem.textContent = "That photo could not be loaded. Trying again, or pick another one.";
     problem.hidden = false;
+    clearTimeout(retry);
+    retry = setTimeout(() => { if (image.isConnected) image.src = address(index); }, 2000);
   });
   function draw() {
     go.disabled = !box;
@@ -486,7 +521,8 @@ async function boxScreen(job) {
 
   const position = el("span", {class: "muted small"});
   const move = (delta) => {
-    index = (index + delta * stride + photos.length * stride) % photos.length;
+    way = delta;
+    index = beside(delta);
     position.textContent = `Photo ${index + 1} of ${photos.length}`;
     hint.textContent = "Drag a box around the whole object.";
     load();

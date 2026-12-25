@@ -16,7 +16,7 @@ from urllib.parse import quote
 import uuid
 from time import monotonic, perf_counter, sleep
 
-from fastapi import BackgroundTasks, Body, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -25,9 +25,9 @@ from app.artifacts import (
     ArtifactUnavailableError,
     UnsafeArtifactPathError,
     bundle_textured_mesh,
-    list_downloadable_artifacts,
     open_downloadable_artifact,
     rebase_output_paths,
+    select_byte_range,
 )
 from app.colmap_runner import ColmapConfig, run_colmap_dense_pipeline, run_colmap_pipeline
 from app.density_budget import inspect_ply_point_budget
@@ -63,6 +63,12 @@ from app.openmvs_runner import (
     openmvs_mesh_input_cloud_path,
     run_openmvs_pipeline,
     validate_openmvs_config_masks,
+)
+from app.point_cloud_preview import (
+    OPENMVS_CLOUDS,
+    ensure_preview,
+    list_artifacts_with_previews,
+    outputs_with_previews,
 )
 from app.reconstruction_region import (
     ReconstructionRegion,
@@ -702,9 +708,11 @@ def delete_scan(scan_id: str) -> dict[str, str]:
 def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
     record = get_scan_status(scan_id)
     try:
-        artifacts = list_downloadable_artifacts(
+        artifacts = list_artifacts_with_previews(
             record.outputs,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
+            # Scans finished before previews existed get theirs on first listing.
+            create=record.status == "complete",
         )
     except ArtifactUnavailableError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -723,11 +731,11 @@ def list_scan_artifacts(scan_id: str) -> list[ScanArtifact]:
 
 
 @app.get("/scans/{scan_id}/files/{relative_path:path}")
-def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
+def download_scan_file(scan_id: str, relative_path: str, request: Request) -> StreamingResponse:
     record = get_scan_status(scan_id)
     try:
         opened = open_downloadable_artifact(
-            record.outputs,
+            outputs_with_previews(record.outputs),
             relative_path,
             allowed_package_roots=(PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR),
         )
@@ -737,15 +745,42 @@ def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     encoded_filename = quote(opened.descriptor.filename, safe="")
+    size = opened.descriptor.byte_count
+    headers = {
+        "Content-Disposition": "attachment; filename*=UTF-8''" + encoded_filename,
+        "Accept-Ranges": "bytes",
+        "ETag": opened.etag,
+    }
+
+    def condition(name: str) -> str:
+        return ",".join(request.headers.getlist(name))
+
     try:
+        # Both conditions keep a client from joining parts of two versions:
+        # If-Match refuses the request, If-Range restarts it from byte zero.
+        if_match = [tag.strip() for tag in condition("if-match").split(",")]
+        if if_match != [""] and "*" not in if_match and opened.etag not in if_match:
+            raise HTTPException(status_code=412, detail="This file has changed.",
+                                headers={"ETag": opened.etag})
+        selected = None
+        if condition("if-range") in ("", opened.etag):
+            try:
+                selected = select_byte_range(condition("range"), size)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=416, detail=str(error),
+                    headers={"ETag": opened.etag, "Content-Range": f"bytes */{size}"},
+                ) from error
+        start, length = selected or (0, size)
+        if selected:
+            headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{size}"
+        headers["Content-Length"] = str(length)
+        opened.file.seek(start)
         return StreamingResponse(
-            _stream_artifact(opened.file),
+            _stream_artifact(opened.file, length),
+            status_code=206 if selected else 200,
             media_type=opened.descriptor.media_type,
-            headers={
-                "Content-Disposition": (
-                    "attachment; filename*=UTF-8''" + encoded_filename
-                )
-            },
+            headers=headers,
             background=BackgroundTask(opened.file.close),
         )
     except BaseException:
@@ -753,9 +788,12 @@ def download_scan_file(scan_id: str, relative_path: str) -> StreamingResponse:
         raise
 
 
-def _stream_artifact(file: BinaryIO, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+def _stream_artifact(
+    file: BinaryIO, remaining: int, chunk_size: int = 1024 * 1024
+) -> Iterator[bytes]:
     try:
-        while chunk := file.read(chunk_size):
+        while remaining and (chunk := file.read(min(chunk_size, remaining))):
+            remaining -= len(chunk)
             yield chunk
     finally:
         file.close()
@@ -1548,6 +1586,9 @@ def publish_delivery_outputs(scan_root: Path, outputs: dict[str, str]) -> None:
         path = scan_root / relative
         if path.is_file() and not path.is_symlink():
             outputs[name] = str(path)
+    for name in OPENMVS_CLOUDS:
+        if name in outputs:
+            ensure_preview(Path(outputs[name]))
 
 
 def _active_scan_root(scan_id: str) -> Path:

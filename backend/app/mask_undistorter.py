@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import fcntl
+from functools import lru_cache
 import math
 from pathlib import Path
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Callable
 
 import numpy as np
 
-from app.mask_processor import MaskValidationResult, validate_openmvs_masks
+from app.mask_processor import MaskValidationResult, map_photos, validate_openmvs_masks
 
 
 class MaskUndistortionError(ValueError):
@@ -141,16 +143,14 @@ def associate_mask_cameras(
     return associations
 
 
-def undistort_mask_array(
-    mask: np.ndarray,
-    source: ColmapCamera,
-    target: ColmapCamera,
-) -> np.ndarray:
-    """Map a capture mask into COLMAP's undistorted PINHOLE image geometry."""
-    if mask.ndim != 2 or mask.shape != (source.height, source.width):
-        raise MaskUndistortionError(
-            f"Mask shape {mask.shape} does not match source camera {(source.height, source.width)}"
-        )
+PixelMap = tuple[np.ndarray, np.ndarray]
+
+
+def build_pixel_map(source: ColmapCamera, target: ColmapCamera) -> PixelMap:
+    """For each target pixel: its flat source index, and whether it lies inside the source.
+
+    Depends only on the two cameras, so photos sharing them can share the map.
+    """
     if source.model != "SIMPLE_RADIAL" or len(source.params) != 4:
         raise MaskUndistortionError(f"Unsupported source camera model: {source.model}")
     if target.model != "PINHOLE" or len(target.params) != 4:
@@ -175,9 +175,23 @@ def undistort_mask_array(
         & (source_y >= 0)
         & (source_y < source.height)
     )
-    output = np.zeros((target.height, target.width), dtype=np.uint8)
-    output[valid] = np.where(mask[source_y[valid], source_x[valid]] > 127, 255, 0)
-    return output
+    return np.where(valid, source_y * source.width + source_x, 0), valid
+
+
+def undistort_mask_array(
+    mask: np.ndarray,
+    source: ColmapCamera,
+    target: ColmapCamera,
+    *,
+    pixel_map: Callable[[ColmapCamera, ColmapCamera], PixelMap] = build_pixel_map,
+) -> np.ndarray:
+    """Map a capture mask into COLMAP's undistorted PINHOLE image geometry."""
+    if mask.ndim != 2 or mask.shape != (source.height, source.width):
+        raise MaskUndistortionError(
+            f"Mask shape {mask.shape} does not match source camera {(source.height, source.width)}"
+        )
+    index, valid = pixel_map(source, target)
+    return ((mask.take(index) > 127) & valid).astype(np.uint8) * np.uint8(255)
 
 
 def undistort_mask_file(
@@ -185,6 +199,8 @@ def undistort_mask_file(
     output_path: Path,
     source: ColmapCamera,
     target: ColmapCamera,
+    *,
+    pixel_map: Callable[[ColmapCamera, ColmapCamera], PixelMap] = build_pixel_map,
 ) -> Path:
     """Decode, transform, and atomically publish a lossless grayscale PNG mask."""
     try:
@@ -200,7 +216,7 @@ def undistort_mask_file(
     except (OSError, ValueError) as error:
         raise MaskUndistortionError(f"Unable to decode capture mask: {input_path}") from error
 
-    transformed = undistort_mask_array(mask, source, target)
+    transformed = undistort_mask_array(mask, source, target, pixel_map=pixel_map)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
@@ -227,6 +243,18 @@ def undistort_mask_file(
 
 
 ModelExporter = Callable[[Path, Path], None]
+
+
+def _shared_pixel_maps() -> Callable[[ColmapCamera, ColmapCamera], PixelMap]:
+    """Build each camera pair's map once, one build at a time to bound memory."""
+    cached = lru_cache(maxsize=4)(build_pixel_map)
+    lock = threading.Lock()
+
+    def pixel_map(source: ColmapCamera, target: ColmapCamera) -> PixelMap:
+        with lock:
+            return cached(source, target)
+
+    return pixel_map
 
 
 def convert_capture_mask_set(
@@ -271,10 +299,18 @@ def convert_capture_mask_set(
                 parse_colmap_image_cameras(target_text / "images.txt"),
             )
             stage_dir = Path(tempfile.mkdtemp(dir=dense_dir, prefix=".masks.stage."))
-            for name, association in associations.items():
+            stage = stage_dir
+            pixel_map = _shared_pixel_maps()
+
+            def undistort(association: MaskCameraAssociation) -> None:
+                name = association.image_name
                 capture_mask = scan_dir / "masks" / "capture" / f"{name}.png"
-                output_mask = stage_dir / Path(name).with_suffix(".mask.png").name
-                undistort_mask_file(capture_mask, output_mask, association.source, association.target)
+                output_mask = stage / Path(name).with_suffix(".mask.png").name
+                undistort_mask_file(
+                    capture_mask, output_mask, association.source, association.target, pixel_map=pixel_map,
+                )
+
+            map_photos(undistort, associations.values())
             result = validate_openmvs_masks(stage_dir, dense_dir / "images")
 
         if output_dir.exists() or output_dir.is_symlink():
