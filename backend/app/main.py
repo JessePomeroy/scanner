@@ -12,7 +12,7 @@ from threading import Thread
 from typing import Annotated, BinaryIO, Iterator, Literal
 from urllib.parse import quote
 import uuid
-from time import monotonic, perf_counter, sleep
+from time import monotonic, perf_counter, time_ns
 
 from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -34,9 +34,12 @@ from app.heavy_work import (
     HeavyWorkBusy,
     HeavyWorkUnavailable,
     Reservation,
+    freed_count,
     heavy_work,
     reserve_heavy_work,
+    wait_for_admission,
 )
+from app.job_line import JobLine, Turn
 from app.jobs import InvalidScanIDError, JobClaimError, JobStore
 from app.mask_undistorter import convert_capture_mask_set
 from app.mask_generator import MaskGenerationError, generate_mask_proposals
@@ -94,6 +97,7 @@ from app.object_box import (
     frame_for_box,
     load_object_box_checkpoint,
     needs_object_box,
+    object_box_checkpoint_time,
     parse_object_box_request,
     publish_object_box_checkpoint,
 )
@@ -114,8 +118,10 @@ async def lifespan(_: FastAPI):
         failed_dir=FAILED_DIR,
         queued=set(queued),
     )
+    # Everyone joins the line before anyone starts, so the order survives a restart.
+    turns = {scan_id: join_job_line(scan_id) for scan_id in queued}
     for scan_id, options in queued.items():
-        Thread(target=run_object_job, args=(scan_id, options),
+        Thread(target=run_object_job, args=(scan_id, options, turns[scan_id]),
                name=f"object-job-{scan_id}", daemon=True).start()
     yield
 
@@ -133,6 +139,7 @@ for directory in [INCOMING_DIR, PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR, JOBS_
     directory.mkdir(parents=True, exist_ok=True)
 
 jobs = JobStore(JOBS_DIR)
+job_line = JobLine()
 
 # "one_box" sends every Object upload through the one-box flow, including
 # uploads from phone builds that still request the older review steps.
@@ -851,32 +858,62 @@ def queued_object_jobs() -> dict[str, ObjectBoxOptions]:
     return queued
 
 
-def run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
-    """Wait for the shared admission, then reconstruct. One heavy job runs at a time."""
+def join_job_line(scan_id: str) -> Turn:
+    """Take a place by when the box was submitted, which the checkpoint records."""
+    try:
+        submitted = object_box_checkpoint_time(find_scan_root(PROCESSING_DIR / scan_id))
+    except (OSError, ScanValidationError):
+        submitted = time_ns()
+    turn = (submitted, scan_id)
+    job_line.join(turn)
+    return turn
+
+
+def run_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = None) -> None:
+    """Wait in line for the shared admission, then reconstruct. One heavy job runs at a time."""
+    if turn is None:
+        turn = join_job_line(scan_id)
+    try:
+        reservation = _wait_for_turn(scan_id, turn)
+    except HeavyWorkBusy as error:
+        record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
+        return
+    finally:
+        # Admitted, failed or crashed: never hold up the jobs behind.
+        job_line.leave(turn)
+    reservation.run(_run_object_job, scan_id, options)
+
+
+def _wait_for_turn(scan_id: str, turn: Turn) -> Reservation:
+    """Return the admission, or raise HeavyWorkBusy when waiting is over or pointless."""
     deadline = monotonic() + ADMISSION_WAIT_SECONDS
     announced = False
+    waiting = HeavyWorkBusy("Scanner is busy: another model is ahead of this one.")
     while True:
-        try:
-            reservation = reserve_heavy_work(f"API object reconstruction {scan_id}")
-            break
-        except HeavyWorkUnavailable as error:
-            record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
-            return
-        except HeavyWorkBusy as error:
-            if monotonic() >= deadline:
-                record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
-                return
-            if not announced:
-                reason = str(error).replace(" Wait for it to finish, then retry manually.", "")
-                jobs.update(
-                    scan_id,
-                    status="processing",
-                    stage="reconstructing",
-                    message=f"Waiting to start automatically. {reason}",
-                )
-                announced = True
-            sleep(ADMISSION_POLL_SECONDS)
-    reservation.run(_run_object_job, scan_id, options)
+        freed = freed_count()
+        if job_line.is_first(turn):
+            try:
+                return reserve_heavy_work(f"API object reconstruction {scan_id}")
+            except HeavyWorkUnavailable:
+                raise
+            except HeavyWorkBusy as error:
+                waiting = error
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise waiting
+        if not announced:
+            reason = str(waiting).replace(" Wait for it to finish, then retry manually.", "")
+            jobs.update(
+                scan_id,
+                status="processing",
+                stage="reconstructing",
+                message=f"Waiting to start automatically. {reason}",
+            )
+            announced = True
+        if job_line.is_first(turn):
+            wait_for_admission(freed, min(ADMISSION_POLL_SECONDS, remaining))
+        else:
+            job_line.wait_until_first(turn, deadline)
 
 
 def _run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:

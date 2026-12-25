@@ -146,6 +146,11 @@ def load_object_box_checkpoint(
     return ObjectBoxOptions(**payload["options"])
 
 
+def object_box_checkpoint_time(scan_root: Path) -> int:
+    """When the checkpoint was written, in nanoseconds; orders queued jobs."""
+    return (scan_root.resolve() / "metadata" / CHECKPOINT_FILENAME).stat().st_mtime_ns
+
+
 def clear_object_box_checkpoint(scan_root: Path) -> bool:
     """Remove the checkpoint; False means there was none to remove."""
     try:
