@@ -27,7 +27,9 @@ Incoming upload persistence depends on a minimal async binary-reader contract.
 FastAPI's `UploadFile` is the production source, while focused fake readers
 exercise chunking, failure, and cancellation. The storage module owns temporary
 files, off-loop sink workers, file/directory sync, no-clobber publication, and
-cleanup. The upload-lifecycle module owns best-effort terminal job recording,
+cleanup. The resumable-upload module owns partial files, their offsets, limits
+and expiry; a finished one is moved into place by the storage module instead of
+copied. The upload-lifecycle module owns best-effort terminal job recording,
 and the API endpoint owns HTTP error mapping.
 
 The backend artifact module owns the boundary between internal reconstruction

@@ -71,7 +71,9 @@ class WebAppTests(unittest.TestCase):
         routes = {(method, route.path) for route in self.main.app.routes
                   for method in getattr(route, "methods", ())}
         called = {
-            ("GET", "/scans/summary"), ("POST", "/scans"), ("GET", "/scans/{scan_id}"),
+            ("GET", "/scans/summary"), ("GET", "/scans/{scan_id}"),
+            ("POST", "/uploads"), ("PATCH", "/uploads/{upload_id}"), ("DELETE", "/uploads/{upload_id}"),
+            ("POST", "/uploads/{upload_id}/resume"), ("POST", "/uploads/{upload_id}/finish"),
             ("DELETE", "/scans/{scan_id}"), ("GET", "/scans/{scan_id}/photos"),
             ("GET", "/scans/{scan_id}/photos/{frame_id}"), ("POST", "/scans/{scan_id}/object-box"),
             ("GET", "/scans/{scan_id}/artifacts"), ("GET", "/scans/{scan_id}/thumbnail"),

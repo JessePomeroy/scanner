@@ -93,6 +93,29 @@ async def store_upload_atomically(
         raise
 
 
+async def store_partial_file(partial: Path, destination: Path) -> int:
+    """Move a finished partial file on the same filesystem to a new destination.
+
+    Gives the same guarantees as ``store_upload_atomically`` without copying.
+    """
+    destination = destination.parent.resolve() / destination.name
+    identity = _path_identity(partial)
+    try:
+        total_bytes = partial.stat().st_size
+        await _run_blocking_cancellation_safe(_sync_and_close, partial.open("rb"))
+        await _run_blocking_cancellation_safe(_publish_without_clobber, partial, destination)
+        await _run_blocking_cancellation_safe(_remove_temporary_name, partial)
+        return total_bytes
+    except BaseException:
+        try:
+            await _run_blocking_cancellation_safe(
+                _cleanup_failed_upload, None, partial, destination, identity
+            )
+        except BaseException:
+            pass
+        raise
+
+
 async def _run_blocking_cancellation_safe(operation, /, *args):
     """Run one sink operation off-loop and wait for its worker before cancelling."""
     task = asyncio.create_task(asyncio.to_thread(operation, *args))

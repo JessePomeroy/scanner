@@ -276,9 +276,11 @@ class UploadValidationLifecycleTests(unittest.IsolatedAsyncioTestCase):
         from fastapi import BackgroundTasks, UploadFile
         return await self.main.upload_scan(
             BackgroundTasks(), UploadFile(file=BytesIO(b"diagnostic fixture")),
-            run_reconstruction=False, run_dense=False, run_openmvs=False,
-            scope_mode="auto_roi", use_masks=False, mask_profile="scene_geometry",
-            review_scope=False,
+            self.main.scan_options(
+                run_reconstruction=False, run_dense=False, run_openmvs=False,
+                scope_mode="auto_roi", use_masks=False, mask_profile="scene_geometry",
+                review_scope=False,
+            ),
         )
 
     async def test_validation_runs_off_event_loop_and_failure_is_terminal(self):
