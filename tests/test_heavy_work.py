@@ -105,6 +105,118 @@ class WorkflowAdmissionTests(unittest.TestCase):
             colmap_runner.run_command(['fixture'])
             self.assertEqual(run.call_args.kwargs['pass_fds'], admission.native_kwargs()['pass_fds'])
 
+    def abandoned(self, service='scans', ignore_stop=False, kill=True):
+        """A supervisor that started one native tool, then died without ending it."""
+        code = '''
+import subprocess, sys
+from app import heavy_work as admission
+admission.check_legacy_workers = lambda **kwargs: None
+admission._service = sys.argv[1] or None
+with admission.heavy_work('abandoned fixture'):
+    child = subprocess.Popen(['sh', '-c', sys.argv[2]], stdout=subprocess.PIPE, **admission.native_kwargs())
+    child.stdout.readline()
+    print(child.pid, flush=True)
+    sys.stdin.read()
+'''
+        tool = ('trap "" TERM; ' if ignore_stop else '') + 'echo ready; exec sleep 60'
+        supervisor = subprocess.Popen(
+            [sys.executable, '-B', '-c', code, service or '', tool], text=True,
+            env={**os.environ, 'PYTHONPATH': str(ROOT / 'backend')}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self.addCleanup(supervisor.stdin.close)
+        self.addCleanup(supervisor.stdout.close)
+        tool_pid = int(supervisor.stdout.readline())
+
+        def clean():
+            supervisor.kill()
+            supervisor.wait(5)
+            if self.alive(tool_pid):
+                os.kill(tool_pid, signal.SIGKILL)
+        self.addCleanup(clean)
+        if kill:
+            supervisor.kill()
+            supervisor.wait(5)
+        return tool_pid
+
+    @staticmethod
+    def alive(pid):
+        try:
+            return Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0] != 'Z'
+        except FileNotFoundError:
+            return False
+
+    def test_restarted_service_ends_the_tool_its_killed_run_left_behind(self):
+        for ignore_stop in (False, True):
+            with self.subTest(ignore_stop=ignore_stop), patch.object(admission, '_service', None):
+                tool = self.abandoned(ignore_stop=ignore_stop)
+                with self.assertRaises(admission.HeavyWorkBusy):
+                    admission.reserve_heavy_work('must stay blocked')
+                with self.assertLogs('uvicorn.error'):
+                    self.assertEqual(admission.end_abandoned_tools('scans'), [tool])
+                admission.reserve_heavy_work('next job').close()
+
+    def test_tools_that_may_belong_to_someone_else_are_left_alone(self):
+        cases = {
+            'another service': dict(service='other scans'),
+            'a launcher that is not a service': dict(service=None),
+            'a supervisor that is still alive': dict(kill=False),
+        }
+        for name, case in cases.items():
+            with self.subTest(name), patch.object(admission, '_service', None):
+                tool = self.abandoned(**case)
+                self.assertEqual(admission.end_abandoned_tools('scans'), [])
+                self.assertTrue(self.alive(tool))
+                self.doCleanups()
+                self.setUp()
+
+    def test_only_the_process_sharing_the_dead_supervisors_lock_is_ended(self):
+        """A new holder, or a process that merely opened the file, is not the old tool."""
+        dead = subprocess.Popen(['true'])
+        dead.wait(5)
+        holder = subprocess.Popen(
+            [sys.executable, '-c', 'import fcntl,sys; f=open(sys.argv[1],"a"); fcntl.flock(f, 2);'
+             'print("held", flush=True); sys.stdin.read()', str(self.lock)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(holder.communicate)
+        holder.stdout.readline()
+        with self.lock.open('r+') as opened, patch.object(admission, '_service', None):
+            # What the file says between a new holder's lock and its own record.
+            opened.write(json.dumps({'label': 'old', 'pid': dead.pid, 'service': 'scans'}))
+            opened.flush()
+            reader = subprocess.Popen(['sleep', '60'], pass_fds=(opened.fileno(),))
+            self.addCleanup(reader.wait)
+            self.addCleanup(reader.kill)
+            self.assertEqual(admission.end_abandoned_tools('scans'), [])
+            self.assertIsNone(holder.poll())
+            self.assertIsNone(reader.poll())
+
+    def test_damaged_or_missing_admission_record_ends_nothing(self):
+        with patch.object(admission, '_service', None):
+            self.assertEqual(admission.end_abandoned_tools('scans'), [])
+            for text in ('', '\0\0', '[]', '{"service": "scans"}', '{"service": "scans", "pid": "1"}',
+                         '{"service": "scans", "pid": 0}', '{"service": "scans", "pid": true}'):
+                self.lock.write_text(text)
+                self.assertEqual(admission.end_abandoned_tools('scans'), [], text)
+
+    def test_stopping_ends_the_running_tool_and_refuses_the_next(self):
+        with admission.heavy_work('stopping job'):
+            tool = subprocess.Popen(['sleep', '60'], **admission.native_kwargs())
+            self.addCleanup(tool.kill)
+            admission.refuse_new_tools()
+            self.assertEqual(admission.end_running_tools(), [tool.pid])
+            self.assertEqual(tool.wait(5), -signal.SIGTERM)
+            with self.assertRaisesRegex(admission.HeavyWorkBusy, 'stopping'):
+                admission.native_kwargs()
+        with admission.heavy_work('a later job'):
+            self.assertIn('pass_fds', admission.native_kwargs())
+
+    def test_every_native_tool_of_a_job_shares_its_admission(self):
+        from app import mask_undistorter, sparse_review
+        with admission.heavy_work('camera export'), patch('subprocess.run') as run:
+            for module in (mask_undistorter, sparse_review):
+                module._export_colmap_model(Path('a'), Path('b'), 'colmap')
+                self.assertEqual(run.call_args.kwargs['pass_fds'], admission.native_kwargs()['pass_fds'])
+
     def test_symlink_lock_rejected_without_changing_target(self):
         target = self.lock.parent / 'original'
         target.write_text('keep')
