@@ -225,6 +225,12 @@ worker failures, or fewer than 80% aligned photos fail the job and preserve its
 archive and working package. Reports retain optional mask overlays; they are
 not a claim of segmentation accuracy. No calibrated SAM2 confidence is invented.
 
+Camera alignment starts from the phone's own positions when they fit the matched
+photos, and COLMAP refines them. Otherwise, or if the result fits poorly, COLMAP
+aligns the photos on its own, with one more try at its default settings when fewer
+than 80% align. `camera_alignment` in `metadata/processing.json` names the way used
+and the reason.
+
 SAM2 has a ten-minute worker timeout. Automatic reconstruction has a total
 30-minute Preview or 45-minute Detail budget, plus point-count gates before
 meshing. The existing shared heavy-work lock prevents competing Scanner jobs.
