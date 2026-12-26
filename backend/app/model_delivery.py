@@ -11,10 +11,11 @@ import json
 import math
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 from time import perf_counter
-from typing import Callable
+from typing import Callable, Sequence
 import zipfile
 
 from app.artifacts import bundle_textured_mesh
@@ -25,7 +26,7 @@ from app.storage import safe_extract_zip
 REPO = Path(__file__).resolve().parents[2]
 PREPARE = REPO / "scripts/blender/prepare_scan_asset.py"
 PREVIEW = REPO / "scripts/blender/model_preview.py"
-MAX_IMAGES_TXT_BYTES = 512 * 1024 * 1024
+MAX_IMAGES_BYTES = 512 * 1024 * 1024
 
 
 def read_camera_view(images_txt: Path, preferred_name: str) -> dict[str, object] | None:
@@ -35,7 +36,7 @@ def read_camera_view(images_txt: Path, preferred_name: str) -> dict[str, object]
     it aligned; otherwise the first aligned photo. The preview is then rendered
     from a direction the person actually photographed.
     """
-    if images_txt.is_symlink() or not images_txt.is_file() or images_txt.stat().st_size > MAX_IMAGES_TXT_BYTES:
+    if images_txt.is_symlink() or not images_txt.is_file() or images_txt.stat().st_size > MAX_IMAGES_BYTES:
         return None
     chosen: tuple[str, list[float]] | None = None
     expect_pose = True
@@ -64,9 +65,29 @@ def read_camera_view(images_txt: Path, preferred_name: str) -> dict[str, object]
                 chosen = (name, values)
             if Path(name).name == preferred_name:
                 break
-    if chosen is None:
+    return _camera_view(*chosen) if chosen is not None else None
+
+
+def read_binary_camera_view(images_bin: Path, preferred_name: str) -> dict[str, object] | None:
+    """``read_camera_view`` for the preferred photo only, from the model COLMAP itself writes."""
+    if images_bin.is_symlink() or not images_bin.is_file() or images_bin.stat().st_size > MAX_IMAGES_BYTES:
         return None
-    name, (qw, qx, qy, qz, tx, ty, tz) = chosen
+    data = images_bin.read_bytes()
+    (count,), offset = struct.unpack_from("<Q", data), 8
+    for _ in range(count):
+        # Image id, rotation and translation, camera id, name, 2D points.
+        end = data.index(b"\0", offset + 64)
+        name = data[offset + 64:end].decode()
+        if Path(name).name == preferred_name:
+            pose = struct.unpack_from("<7d", data, offset + 4)
+            return _camera_view(name, pose) if all(math.isfinite(value) for value in pose) else None
+        (points,) = struct.unpack_from("<Q", data, end + 1)
+        offset = end + 9 + 24 * points
+    return None
+
+
+def _camera_view(name: str, pose: Sequence[float]) -> dict[str, object] | None:
+    qw, qx, qy, qz, tx, ty, tz = pose
     norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
     if norm == 0:
         return None
@@ -87,6 +108,14 @@ def export_camera_view(
     *, timeout_seconds: float = 120,
 ) -> dict[str, object] | None:
     """Best effort: any problem returns None and the preview uses a default view."""
+    try:
+        view = read_binary_camera_view(sparse_model / "images.bin", preferred_name)
+    except (OSError, ValueError, struct.error):
+        view = None
+    if view is not None:
+        return view
+    # COLMAP reads what the lines above could not, and lists photos in order when
+    # the preferred one did not align.
     try:
         work_dir.mkdir(parents=True, exist_ok=False)
         with (work_dir / "export.log").open("x") as log:

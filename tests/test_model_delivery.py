@@ -111,6 +111,43 @@ class CameraViewTests(unittest.TestCase):
                 self.assertIsNone(read_camera_view(self.path, "a.jpg"))
         self.assertIsNone(read_camera_view(self.root / "missing.txt", "a.jpg"))
 
+    def binary_model(self, *photos):
+        """A COLMAP images.bin holding (name, seven pose numbers, 2D point count) per photo."""
+        sparse = self.root / "sparse"
+        sparse.mkdir(exist_ok=True)
+        data = struct.pack("<Q", len(photos))
+        for number, (name, pose, points) in enumerate(photos, 1):
+            data += struct.pack("<i7di", number, *pose, 1) + name.encode() + b"\0"
+            data += struct.pack("<Q", points) + bytes(24 * points)
+        (sparse / "images.bin").write_bytes(data)
+        return sparse
+
+    def test_boxed_photo_is_read_from_the_model_without_starting_colmap(self):
+        pose = (0.5, 0.5, 0.1, -0.7, 1.25, -2.0, 3.0)
+        sparse = self.binary_model(("a.jpg", (1, 0, 0, 0, 9, 9, 9), 3), ("b.jpg", pose, 0))
+        self.write("1 1 0 0 0 9 9 9 1 a.jpg", "", f"2 {' '.join(map(repr, pose))} 1 b.jpg", "")
+        with patch("app.model_delivery.subprocess.run", side_effect=AssertionError("COLMAP started")):
+            view = export_camera_view("colmap", sparse, self.root / "text", "b.jpg")
+        self.assertEqual(view, read_camera_view(self.path, "b.jpg"))
+        self.assertFalse((self.root / "text").exists())
+
+    def test_colmap_is_asked_when_the_model_file_does_not_give_the_boxed_photo(self):
+        def exported(command, **kwargs):
+            (Path(command[command.index("--output_path") + 1]) / "images.txt").write_text("1 1 0 0 0 4 0 0 1 a.jpg\n\n")
+            return SimpleNamespace(returncode=0)
+
+        good = self.binary_model(("a.jpg", (1, 0, 0, 0, 9, 9, 9), 3), ("b.jpg", (1, 0, 0, 0, 1, 1, 1), 1))
+        whole = (good / "images.bin").read_bytes()
+        nan = float("nan")
+        cases = {"photo not aligned": ("z.jpg", whole), "cut short": ("b.jpg", whole[:120]), "empty": ("b.jpg", b""),
+                 "wrong layout": ("b.jpg", struct.pack("<Q", 5) + b"\xff" * 400),
+                 "bad numbers": ("n.jpg", self.binary_model(("n.jpg", (nan, 0, 0, 0, 1, 1, 1), 0)).joinpath("images.bin").read_bytes())}
+        for number, (name, (preferred, data)) in enumerate(cases.items()):
+            with self.subTest(name), patch("app.model_delivery.subprocess.run", side_effect=exported):
+                (good / "images.bin").write_bytes(data)
+                view = export_camera_view("colmap", good, self.root / f"text-{number}", preferred)
+                self.assertEqual(view["location"], [-4.0, 0.0, 0.0])
+
     def test_camera_export_failure_is_only_a_missing_view(self):
         failed = SimpleNamespace(returncode=1)
         with patch("app.model_delivery.subprocess.run", return_value=failed):
