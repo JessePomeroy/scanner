@@ -53,8 +53,14 @@ Bytes go straight to `scans/incoming/resumable/`, and finishing moves the file
 to `scans/incoming/` through the same job creation and checks as `POST /scans`.
 A wrong offset, a second simultaneous writer or an early finish answers 409,
 more bytes than declared (or a size over 16 GiB) 413, and a full disk 507; the
-bytes already stored stay usable. A partial file untouched for 24 hours is
-removed at the next upload or backend start.
+bytes already stored stay usable. An upload that has been silent for 24 hours is
+removed, checked every hour and at every start.
+
+At most eight uploads can be open, and a new one is only accepted when the disk
+also has room for what the others have yet to send. When either limit is reached,
+the longest-silent uploads make way: after ten minutes without data, or one
+minute if nothing was ever sent. If that is not enough the new upload is refused
+with 429 or 507. An upload that is receiving data is never removed.
 
 ## iOS App
 

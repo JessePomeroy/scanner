@@ -320,6 +320,11 @@ async function sendUpload() {
       } else if (error.status && ![502, 503, 504].includes(error.status)) {
         mine.error = error.message;
         return refreshHome();
+      } else if (!(await mine.file.slice(0, 1).arrayBuffer().catch(() => null))) {
+        // The ZIP was changed or moved since it was chosen, so no retry can work.
+        mine.file = null;
+        mine.error = "The ZIP can no longer be read. Choose it again.";
+        return refreshHome();
       }
       mine.waiting = true;
       refreshHome();
