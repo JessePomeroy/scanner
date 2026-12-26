@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.mask_generator import (  # noqa: E402
     MaskGenerationError,
     PolygonInterpolationMaskGenerator,
+    _outline,
     _widen,
     _write_mask,
     generate_mask_proposals,
@@ -189,6 +190,15 @@ class MaskGeneratorTests(unittest.TestCase):
                 with self.subTest(size=size, pixels=pixels):
                     expected = np.asarray(image.filter(ImageFilter.MaxFilter(2 * pixels + 1)))
                     np.testing.assert_array_equal(_widen(np.asarray(image), pixels), expected)
+
+    def test_review_outline_matches_pillows_filters(self) -> None:
+        noise = np.random.default_rng(1).random((61, 97)) > 0.9
+        for values in (noise, ~noise, noise[:4, :3], np.ones((9, 9), bool), np.zeros((9, 9), bool)):
+            with self.subTest(size=values.shape, kept=values.mean()):
+                mask = Image.fromarray(values.astype(np.uint8) * 255)
+                expected = ImageChops.difference(
+                    mask.filter(ImageFilter.MaxFilter(7)), mask.filter(ImageFilter.MinFilter(7)))
+                self.assertEqual(_outline(mask).tobytes(), expected.tobytes())
 
     def test_mask_measurements_match_its_kept_pixels(self) -> None:
         region = MaskAuthoringRegion("keep", tuple(
