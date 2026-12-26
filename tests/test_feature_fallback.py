@@ -1,4 +1,4 @@
-"""Small photo copies only save time: whenever they fail, features come from the photos themselves."""
+"""Small photo copies only save time: when they fail to give cameras, the photos themselves are used."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from heavy_work_fixture import isolated_heavy_work
 from test_sam2_generator import fake_worker, single_box_scan
 
 
-class ReachedMatching(Exception):
-    """Features are stored; later steps are covered elsewhere."""
+class CamerasFound(Exception):
+    """The photos are aligned; later steps are covered elsewhere."""
 
 
 class FeatureFallbackTests(unittest.TestCase):
@@ -40,17 +40,18 @@ class FeatureFallbackTests(unittest.TestCase):
             generation = generate_mask_proposals(self.root, load_scan_metadata(self.root / "metadata").frames)
         self.replace("generate_mask_proposals", return_value=generation)
         self.replace("restore_colmap_photo_pixels")
-        self.replace("record_colmap_intake")
+        self.replace("record_colmap_intake", return_value={"registered_image_count": 99})
+        self.replace("build_colmap_dense_commands", side_effect=CamerasFound)
         self.extractions = []  # (which photos, whether a database was already there)
 
     def replace(self, name, **options):
         return self.enterContext(patch.object(object_pipeline, name, **options))
 
-    def run_features(self, small_result=0, full_result=0):
-        """Run up to matching. Each result is COLMAP's exit code, or an exception it raises."""
+    def find_cameras(self, small_result=0, full_result=0, later=lambda step: 0):
+        """Run up to the cameras. Each result is COLMAP's exit code, or an exception it raises."""
         def native(command, **kwargs):
             if command[1] != "feature_extractor":
-                raise ReachedMatching
+                return SimpleNamespace(returncode=later(command[1]))
             database = self.root / "database.db"
             small = bool(self.small_copies())
             kind = "small" if small else "full"
@@ -80,8 +81,8 @@ class FeatureFallbackTests(unittest.TestCase):
         self.assertRegex(self.recorded()["small_copies_error"], reason)
 
     def test_working_small_copies_are_used_and_recorded(self):
-        with self.assertRaises(ReachedMatching):
-            self.run_features()
+        with self.assertRaises(CamerasFound):
+            self.find_cameras()
         self.assertEqual(self.extractions, [("small", False)])
         self.assertEqual(self.small_copies(), [])
         self.assertEqual(self.recorded()["features_from"], "small_copies")
@@ -90,8 +91,8 @@ class FeatureFallbackTests(unittest.TestCase):
         stalled = subprocess.TimeoutExpired("colmap", object_pipeline.SMALL_COPIES_TIME_LIMIT)
         for result, reason in ((1, "features-1 failed"), (-signal.SIGKILL, "features-1 failed"), (stalled, "time limit")):
             with self.subTest(result=result):
-                with self.assertRaises(ReachedMatching):
-                    self.run_features(small_result=result)
+                with self.assertRaises(CamerasFound):
+                    self.find_cameras(small_result=result)
                 self.assertEqual(self.extractions, [("small", False), ("full", False)])
                 self.assert_started_over(reason)
             self.reset()
@@ -105,13 +106,36 @@ class FeatureFallbackTests(unittest.TestCase):
         for name, effect, reason in (
             ("prepare_colmap_sparse_execution", prepare, "MemoryError"),
             ("restore_colmap_photo_pixels", ValueError("Unexpected COLMAP camera model"), "camera model"),
-            ("record_colmap_intake", [ValueError("image intake mismatch"), None], "intake mismatch"),
+            ("record_colmap_intake", [ValueError("image intake mismatch"), None, {"registered_image_count": 99}],
+             "intake mismatch"),
         ):
             with self.subTest(name):
-                with patch.object(object_pipeline, name, side_effect=effect), self.assertRaises(ReachedMatching):
-                    self.run_features()
+                with patch.object(object_pipeline, name, side_effect=effect), self.assertRaises(CamerasFound):
+                    self.find_cameras()
                 self.assert_started_over(reason)
             self.reset()
+
+    def test_photos_that_do_not_align_from_small_copies_start_over(self):
+        def fail_first(step):
+            return lambda command: int(command == step and self.extractions[-1][0] == "small")
+
+        for step, reason in (("exhaustive_matcher", "matching failed"), ("mapper", "mapping failed")):
+            with self.subTest(step):
+                with self.assertRaises(CamerasFound):
+                    self.find_cameras(later=fail_first(step))
+                self.assert_started_over(reason)
+            self.reset()
+        too_few, enough = {"registered_image_count": 2}, {"registered_image_count": 99}
+        with patch.object(object_pipeline, "record_colmap_intake", side_effect=[None, too_few, None, enough]), \
+                self.assertRaises(CamerasFound):
+            self.find_cameras()
+        self.assert_started_over("Too few photos aligned")
+
+    def test_photos_that_never_align_are_tried_twice_and_named(self):
+        with patch.object(object_pipeline, "record_colmap_intake", return_value={"registered_image_count": 2}), \
+                self.assertRaisesRegex(RuntimeError, "Too few photos aligned"):
+            self.find_cameras()
+        self.assertEqual(self.extractions, [("small", False), ("full", False)])
 
     def reset(self):
         """Give the next case the fresh workspace the pipeline insists on."""
@@ -120,7 +144,7 @@ class FeatureFallbackTests(unittest.TestCase):
 
     def test_stop_signal_is_not_answered_by_starting_over(self):
         with self.assertRaisesRegex(RuntimeError, "features-1 failed"):
-            self.run_features(small_result=-signal.SIGTERM)
+            self.find_cameras(small_result=-signal.SIGTERM)
         self.assertEqual(self.extractions, [("small", False)])
         self.assertEqual(self.small_copies(), [])
 
@@ -128,13 +152,13 @@ class FeatureFallbackTests(unittest.TestCase):
         preset = object_pipeline.ObjectPreset(1600, 960, 1, 1, 0)
         with patch.dict(object_pipeline.OBJECT_PRESETS, preview=preset), \
                 self.assertRaisesRegex(TimeoutError, "exceeded the reconstruction time limit"):
-            self.run_features()
+            self.find_cameras()
         self.assertEqual((self.extractions, self.small_copies()), ([], []))
 
     def test_full_disk_is_named_instead_of_tried_again(self):
         with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=1_000_000)), \
                 self.assertRaisesRegex(RuntimeError, "The disk is full"):
-            self.run_features(small_result=1)
+            self.find_cameras(small_result=1)
         self.assertEqual(self.extractions, [("small", False)])
         self.assertFalse((self.root / "database.db").exists())
 
@@ -147,12 +171,12 @@ class FeatureFallbackTests(unittest.TestCase):
 
         with patch.object(object_pipeline, "prepare_colmap_sparse_execution", side_effect=damage), \
                 self.assertRaisesRegex(ValueError, f"Unable to decode.*{photo.name}"):
-            self.run_features()
+            self.find_cameras()
         self.assertEqual(self.extractions, [])
 
     def test_failure_of_both_reports_the_photos_failure(self):
         with self.assertRaisesRegex(RuntimeError, "features-full-size-1 failed"):
-            self.run_features(small_result=1, full_result=1)
+            self.find_cameras(small_result=1, full_result=1)
         self.assertEqual(len(self.extractions), 2)
 
 
