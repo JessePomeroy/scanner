@@ -16,6 +16,7 @@ from typing import Callable
 
 import numpy as np
 
+from app.colmap_text import write_text_model
 from app.mask_processor import MaskValidationResult, map_photos, validate_openmvs_masks
 
 
@@ -290,8 +291,9 @@ def convert_capture_mask_set(
             target_text = temporary_root / "target"
             source_text.mkdir()
             target_text.mkdir()
-            exporter(scan_dir / "sparse" / "0", source_text)
-            exporter(dense_dir / "sparse", target_text)
+            for model, text in ((scan_dir / "sparse" / "0", source_text), (dense_dir / "sparse", target_text)):
+                if not write_text_model(model, text):
+                    exporter(model, text)
             associations = associate_mask_cameras(
                 parse_colmap_cameras(source_text / "cameras.txt"),
                 parse_colmap_image_cameras(source_text / "images.txt"),
