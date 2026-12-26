@@ -5,7 +5,7 @@ was not embedded cannot be hidden by a file that happens to still be on disk.
 Nothing is saved back into the checked files.
 
     blender --background --python model_preview.py -- \
-        model.blend model.glb preview.png report.json [--view view.json]
+        model.blend model.glb preview.png report.json [--view view.json] [--match-surface]
 """
 
 from __future__ import annotations
@@ -52,9 +52,64 @@ def check_scene(bpy, label: str, *, require_packed: bool) -> dict[str, object]:
             raise ValueError(f"{label}: texture is not embedded")
     return {
         "meshes": len(meshes),
+        "vertices": sum(len(obj.data.vertices) for obj in meshes),
         "faces": sum(len(obj.data.polygons) for obj in meshes),
         "textures": sorted(list(image.size) for image in images),
     }
+
+
+def world_positions(obj):
+    import numpy as np
+
+    positions = np.empty(len(obj.data.vertices) * 3, dtype=np.float32)
+    obj.data.vertices.foreach_get("co", positions)
+    world = np.array(obj.matrix_world, dtype=np.float32)
+    return positions.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+
+
+def surface(bpy):
+    """Position and texture coordinate of every triangle corner, one row per triangle.
+
+    Rows are grouped by material, which is how a GLB stores them.
+    """
+    import numpy as np
+
+    rows = []
+    for obj in mesh_objects(bpy):
+        mesh = obj.data
+        if len(mesh.loops) != 3 * len(mesh.polygons):
+            raise ValueError("mesh is not made of triangles")
+        corners = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", corners)
+        texture = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+        mesh.uv_layers.active.uv.foreach_get("vector", texture)
+        materials = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", materials)
+        triangles = np.hstack([world_positions(obj)[corners], texture.reshape(-1, 2)]).reshape(-1, 15)
+        rows.append(triangles[np.argsort(materials, kind="stable")])
+    return np.concatenate(rows)
+
+
+def check_same_surface(glb, blend) -> None:
+    import numpy as np
+
+    if glb.shape != blend.shape or not np.allclose(glb, blend, rtol=1e-6, atol=1e-6):
+        raise ValueError("glb: triangles or texture coordinates differ from the Blender file")
+
+
+def check_shading(bpy, label: str) -> None:
+    """Smoothed corners must still face the same way as their own triangle."""
+    import numpy as np
+
+    for obj in mesh_objects(bpy):
+        mesh = obj.data
+        corners = np.empty(len(mesh.loops) * 3, dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", corners)
+        faces = np.empty(len(mesh.polygons) * 3, dtype=np.float32)
+        mesh.polygon_normals.foreach_get("vector", faces)
+        agreement = (corners.reshape(-1, 3, 3) * faces.reshape(-1, 1, 3)).sum(axis=2)
+        if not np.mean(agreement > 0) > 0.999:
+            raise ValueError(f"{label}: shading does not follow the surface")
 
 
 def framing(meshes):
@@ -62,10 +117,7 @@ def framing(meshes):
     import numpy as np
     from mathutils import Vector
 
-    coordinates = np.concatenate([
-        np.array([tuple(obj.matrix_world @ vertex.co) for vertex in obj.data.vertices])
-        for obj in meshes
-    ])
+    coordinates = np.concatenate([world_positions(obj) for obj in meshes]).astype(np.float64)
     low = Vector(np.quantile(coordinates, 0.01, axis=0))
     high = Vector(np.quantile(coordinates, 0.99, axis=0))
     diagonal = (high - low).length
@@ -148,6 +200,9 @@ def main() -> None:
         index = arguments.index("--view")
         view_path = Path(arguments[index + 1])
         del arguments[index:index + 2]
+    match_surface = "--match-surface" in arguments
+    if match_surface:
+        arguments.remove("--match-surface")
     blend, glb, preview, report = map(Path, arguments)
     for path in (preview, report):
         if path.exists() or path.is_symlink():
@@ -157,8 +212,13 @@ def main() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(glb))
     results = {"glb": check_scene(bpy, "glb", require_packed=False)}
+    if match_surface:
+        glb_surface = surface(bpy)
+        check_shading(bpy, "glb")
     bpy.ops.wm.open_mainfile(filepath=str(blend))
     results["blend"] = check_scene(bpy, "blend", require_packed=True)
+    if match_surface:
+        check_same_surface(glb_surface, surface(bpy))
     results["preview"] = render_preview(bpy, preview, view)
     with report.open("x") as stream:
         json.dump({"status": "passed", "assets": results}, stream, indent=2)
