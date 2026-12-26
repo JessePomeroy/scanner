@@ -98,6 +98,66 @@ class ObjectPipelineInputTests(unittest.TestCase):
         self.fail_during_features((TimeoutError, "exceeded the reconstruction time limit"),
                                   patch("app.object_pipeline.prepare_colmap_sparse_execution", side_effect=TimeoutError))
 
+    def align(self, matched, *mappings):
+        """Run up to the camera positions; ``mappings`` holds the photos each attempt aligns, or its error."""
+        frames = load_scan_metadata(self.root/"metadata").frames
+        with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
+            generation = generate_mask_proposals(self.root, frames)
+        phases, attempts = [], iter(mappings)
+
+        def native_command(command, **kwargs):
+            phases.append(command[1])
+            if command[1] == "mapping":
+                self.assertEqual(list((self.root/"sparse").iterdir()), [])
+                (self.root/"sparse/0").mkdir()
+            return SimpleNamespace(returncode=0)
+
+        def intake(*args, include_registration=False):
+            aligned = next(attempts) if include_registration else 0
+            if isinstance(aligned, Exception):
+                raise aligned
+            return {"registered_image_count":aligned}
+
+        patches = {
+            "generate_mask_proposals": {"return_value":generation},
+            "prepare_colmap_sparse_execution": {"return_value":([["colmap","matching"],["colmap","mapping"]],{})},
+            "restore_colmap_photo_pixels": {},
+            "match_photos": {"return_value":{"matched":matched}},
+            "record_colmap_intake": {"side_effect":intake},
+            "build_colmap_dense_commands": {"side_effect":InterruptedError("reached the next step")},
+        }
+        for name, options in patches.items():
+            self.enterContext(patch(f"app.object_pipeline.{name}", **options))
+        with patch("app.object_pipeline.subprocess.run", side_effect=native_command):
+            try:
+                reconstruct_object(validate_and_report_scan(self.root), "preview")
+            except InterruptedError:
+                phases.append("next step")
+            finally:
+                self.phases = phases
+                steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
+                self.matching = steps["photo_matching"]
+
+    def test_likely_pairs_that_align_the_photos_are_enough(self):
+        self.align("likely_pairs", 5)
+        self.assertEqual(self.phases, ["mapping", "next step"])
+        self.assertEqual(self.matching["matched"], "likely_pairs")
+
+    def test_too_few_aligned_photos_match_the_remaining_pairs_and_align_again(self):
+        self.align("likely_pairs", 4, 5)
+        self.assertEqual(self.phases, ["mapping", "matching", "mapping", "next step"])
+        self.assertEqual(self.matching["matched"], "every_pair")
+        self.assertIn("only 4 of 5 photos", self.matching["reason"])
+
+    def test_a_failed_alignment_from_likely_pairs_is_retried_with_every_pair(self):
+        self.align("likely_pairs", ValueError("no model"), 5)
+        self.assertEqual(self.phases, ["mapping", "matching", "mapping", "next step"])
+
+    def test_alignment_from_every_pair_is_not_repeated(self):
+        with self.assertRaisesRegex(RuntimeError, "Too few photos aligned"):
+            self.align("every_pair", 3)
+        self.assertEqual(self.phases, ["mapping"])
+
     def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
         frames = load_scan_metadata(self.root/"metadata").frames
         with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):

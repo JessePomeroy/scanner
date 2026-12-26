@@ -14,8 +14,8 @@ from time import perf_counter
 from typing import Callable, Literal
 
 from app.colmap_runner import (
-    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, build_colmap_dense_commands, prepare_colmap_output_directories,
-    prepare_colmap_sparse_execution, record_colmap_intake, restore_colmap_photo_pixels,
+    ColmapConfig, ColmapIntakeReport, FEATURE_IMAGE_MAX_SIZE, build_colmap_dense_commands,
+    prepare_colmap_output_directories, prepare_colmap_sparse_execution, record_colmap_intake, restore_colmap_photo_pixels,
 )
 from app.heavy_work import guarded, native_kwargs
 from app.mask_authoring import load_mask_authoring_plan, single_box_selection
@@ -27,6 +27,7 @@ from app.mask_undistorter import convert_capture_mask_set
 from app.openmvs_runner import (
     OpenMVSConfig, build_openmvs_commands, inspect_openmvs_dense_cloud, validate_openmvs_config_masks,
 )
+from app.photo_pairs import match_photos
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import PreparedScanPackage, validate_and_report_scan
 from app.texture_quality import write_texture_report
@@ -59,6 +60,8 @@ MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
 # Refine all cameras together each time the model doubles, not after every 10% of
 # growth (COLMAP's default of 1.1). They are always refined once more at the end.
 MAPPING_REFINE_GROWTH = 2.0
+# If fewer photos than this align after matching only the likely pairs, match every pair and try again.
+LIKELY_PAIRS_MINIMUM_ALIGNED = 0.95
 
 # Plain-language progress shown to the person waiting. Native phases map onto
 # these steps so the count stays fixed whatever the capture's photo sizes are.
@@ -74,7 +77,8 @@ OBJECT_STEPS = (
     "Making Blender files",
 )
 _PHASE_STEPS = {
-    "features": 2, "matching": 3, "mapping": 4, "undistortion": 5, "mask-camera-export": 5,
+    "features": 2, "matching-nearby": 3, "matching-loose": 3, "matching": 3,
+    "mapping": 4, "matching-rest": 4, "undistortion": 5, "mask-camera-export": 5,
     "undistortion-cameras": 5, "undistortion-colmap": 5,
     "InterfaceCOLMAP": 5, "DensifyPointCloud": 6, "ReconstructMesh": 7, "RefineMesh": 7,
     "TextureMesh": 8,
@@ -189,12 +193,32 @@ def reconstruct_object(
                     "--SiftExtraction.max_num_features","4096"])
     restore_colmap_photo_pixels(root, groups)
     record_colmap_intake(root, groups, colmap)
-    execute("matching", sparse[-2] + ["--FeatureMatching.num_threads","4"])
-    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0",
-            "--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
-            "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
-            environment=MAPPING_ENVIRONMENT)
-    intake = record_colmap_intake(root, groups, colmap, include_registration=True)
+    every_pair = sparse[-2] + ["--FeatureMatching.num_threads","4"]
+    matching = match_photos(root, every_pair, execute)
+    package.record_processing_step("photo_matching", matching)
+
+    def map_photos() -> ColmapIntakeReport:
+        execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0",
+                "--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
+                "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
+                environment=MAPPING_ENVIRONMENT)
+        return record_colmap_intake(root, groups, colmap, include_registration=True)
+
+    try:
+        intake = map_photos()
+        aligned = intake["registered_image_count"]
+    except (RuntimeError, ValueError):
+        if matching["matched"] == "every_pair":
+            raise
+        aligned = 0
+    if matching["matched"] != "every_pair" and aligned < report.image_count*LIKELY_PAIRS_MINIMUM_ALIGNED:
+        # Match the pairs that were left out, then work out the camera positions again.
+        execute("matching-rest", every_pair)
+        package.record_processing_step("photo_matching", {**matching, "matched":"every_pair",
+            "reason":f"only {aligned} of {report.image_count} photos aligned from the likely pairs"})
+        shutil.rmtree(root/"sparse")
+        prepare_colmap_output_directories(root)
+        intake = map_photos()
     if intake["registered_image_count"] < max(3, math.ceil(report.image_count*.8)):
         raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
     undistort = build_colmap_dense_commands(root,colmap)[0] + [
