@@ -139,7 +139,8 @@ toolchains after the base CachyOS environment is known:
 `scripts/build_reconstruction_tools.sh` does steps 1 and 2 with the pinned
 revisions, flags and patches. It expects METIS 5.2.1, GKlib, nanoflann 1.9.0 and
 VCG 2025.07 under `~/ScannerToolchains`, as on the recovered workstation. Each
-build goes into its own dated folder; `--link` switches `~/.local/bin` to it.
+build goes into its own new dated folder; `--link` switches `~/.local/bin` to it
+once every command starts, and `--back` undoes the switch.
 
 Run it again after a system upgrade replaces OpenCV, OpenImageIO or libjxl. Until
 then every command that used the old version stops with `error while loading
