@@ -217,6 +217,40 @@ with admission.heavy_work('abandoned fixture'):
                 module._export_colmap_model(Path('a'), Path('b'), 'colmap')
                 self.assertEqual(run.call_args.kwargs['pass_fds'], admission.native_kwargs()['pass_fds'])
 
+    def test_threads_of_one_backend_never_take_each_other_for_another_backend(self):
+        turn, answers, flock = admission.NextTurn(), [], admission.fcntl.flock
+        together = threading.Barrier(2)
+
+        def slow_flock(fd, operation):
+            flock(fd, operation)
+            threading.Event().wait(0.1)  # locked, but not yet noted as ours
+
+        def claim():
+            together.wait(5)
+            answers.append(turn.claim())
+
+        with patch.object(admission.fcntl, 'flock', side_effect=slow_flock):
+            threads = [threading.Thread(target=claim) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(answers, [True, True])
+        self.assertFalse(admission.NextTurn().claim())
+        turn.release()
+        other = admission.NextTurn()
+        self.assertTrue(other.claim())
+        other.release()
+
+    def test_released_turn_is_free_even_while_a_process_is_being_started(self):
+        turn, other = admission.NextTurn(), admission.NextTurn()
+        self.assertTrue(turn.claim())
+        copy = os.dup(turn._fd)  # what a child holds between its fork and its exec
+        self.addCleanup(os.close, copy)
+        turn.release()
+        self.assertTrue(other.claim())
+        other.release()
+
     def test_symlink_lock_rejected_without_changing_target(self):
         target = self.lock.parent / 'original'
         target.write_text('keep')

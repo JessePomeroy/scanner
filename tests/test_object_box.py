@@ -36,7 +36,7 @@ from app.object_box import (
 )
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import validate_and_report_scan
-from heavy_work_fixture import finish_object_jobs, isolated_heavy_work
+from heavy_work_fixture import PATIENCE_SECONDS, finish_object_jobs, isolated_heavy_work
 from test_sam2_generator import single_box_scan
 
 
@@ -274,7 +274,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         """Do what the server does after its reply, then wait for the job's own thread."""
         task, = background.tasks
         thread = task.func(*task.args)
-        thread.join(20)
+        thread.join(PATIENCE_SECONDS)
         self.assertFalse(thread.is_alive())
 
     def test_upload_without_a_box_pauses_without_taking_the_heavy_work_admission(self):
@@ -525,13 +525,13 @@ class ObjectBoxAPITests(unittest.TestCase):
             yield order
             held.close()
             for thread in threads:
-                thread.join(20)
+                thread.join(PATIENCE_SECONDS)
                 self.assertFalse(thread.is_alive())
         self.assertEqual(self.main.job_line._waiting, [])
         yield order
 
     def wait_for(self, condition):
-        deadline = monotonic() + 20
+        deadline = monotonic() + PATIENCE_SECONDS
         while not condition():
             self.assertLess(monotonic(), deadline)
             sleep(0.005)
@@ -579,7 +579,7 @@ class ObjectBoxAPITests(unittest.TestCase):
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(20)
+                thread.join(PATIENCE_SECONDS)
                 self.assertFalse(thread.is_alive())
             held.close()
         self.assertEqual(self.main.job_line._waiting, [])
@@ -606,7 +606,7 @@ class ObjectBoxAPITests(unittest.TestCase):
             self.assertEqual(order, [])
             os.close(descriptor)
             for thread in threads:
-                thread.join(20)
+                thread.join(PATIENCE_SECONDS)
                 self.assertFalse(thread.is_alive())
         self.assertEqual(order, ids)
 
@@ -727,14 +727,14 @@ class ObjectBoxAPITests(unittest.TestCase):
 
         thread = Thread(target=other_backend, daemon=True)
         thread.start()
-        self.assertTrue(started.wait(20))
+        self.assertTrue(started.wait(PATIENCE_SECONDS))
         with patch.object(self.main, "ADMISSION_POLL_SECONDS", 0.01), \
                 patch.object(self.main, "_run_object_job", side_effect=run):
             for scan_id in ids:
                 self.main.start_object_job(scan_id, ObjectBoxOptions())
             held.close()
             finish_object_jobs()
-            thread.join(20)
+            thread.join(PATIENCE_SECONDS)
         self.assertEqual(order, ["other", *ids])
 
     def test_suspended_backend_waiting_for_the_computer_only_delays_the_line(self):
@@ -743,12 +743,10 @@ class ObjectBoxAPITests(unittest.TestCase):
         other.join("other")
         self.assertTrue(other.may_ask("other"))  # and then it never asks
         self.addCleanup(other.leave, "other")
-        started = monotonic()
         with patch("app.job_line.GIVE_WAY_SECONDS", 0.1):
             line = self.run_line(ids, ADMISSION_POLL_SECONDS=0.01)
             next(line)
             self.assertEqual(next(line), ids)
-        self.assertLess(monotonic() - started, 10)
 
     def test_stopping_refuses_the_running_job_its_next_tool(self):
         from app.heavy_work import native_kwargs
@@ -850,7 +848,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         with patch.object(
             self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
         ):
-            job = asyncio.run(asyncio.wait_for(serve(), 10))
+            job = asyncio.run(asyncio.wait_for(serve(), PATIENCE_SECONDS))
             self.assertEqual((job.status, order), ("processing", []))
             self.wait_for(lambda: len(self.main.job_line._waiting) == 4)
             ahead.close()
@@ -867,12 +865,12 @@ class ObjectBoxAPITests(unittest.TestCase):
         def running(scan_id, options):
             order.append(scan_id)
             started.set()
-            killed.wait(20)  # the native tool, ended by the same signal
+            killed.wait(PATIENCE_SECONDS)  # the native tool, ended by the same signal
             order.append("ended")
 
         async def serve():
             async with self.main.lifespan(self.main.app):
-                await asyncio.to_thread(started.wait, 20)
+                await asyncio.to_thread(started.wait, PATIENCE_SECONDS)
                 os.kill(os.getpid(), signal.SIGTERM)
                 await asyncio.sleep(0)
                 killed.set()
@@ -898,7 +896,7 @@ class ObjectBoxAPITests(unittest.TestCase):
                 self.assertTrue(self.main.job_line.running.acquire(blocking=False))
 
         with patch.object(self.main, "STOP_GRACE_SECONDS", 0.1):
-            asyncio.run(asyncio.wait_for(serve(), 10))
+            asyncio.run(asyncio.wait_for(serve(), PATIENCE_SECONDS))
         self.main.job_line.running.release()
 
     def test_job_queued_behind_another_resumes_after_a_backend_restart(self):

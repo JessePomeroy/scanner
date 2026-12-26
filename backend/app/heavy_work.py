@@ -253,11 +253,15 @@ class NextTurn:
     """
     def __init__(self) -> None:
         self._fd: int | None = None
+        # Two threads claiming at once would mistake each other for another backend.
+        self._mutex = threading.Lock()
 
     def claim(self) -> bool:
         """False while another backend's front job holds it."""
-        if self._fd is not None:
-            return True
+        with self._mutex:
+            return self._fd is not None or self._claim()
+
+    def _claim(self) -> bool:
         path = lock_path()
         try:
             fd = os.open(path.with_name(path.name + '.next'),
@@ -273,9 +277,12 @@ class NextTurn:
         return True
 
     def release(self) -> None:
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        with self._mutex:
+            if self._fd is not None:
+                # Unlock, not just close: a process being started right now holds a copy.
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                os.close(self._fd)
+                self._fd = None
 
 
 def end_running_tools() -> list[int]:
