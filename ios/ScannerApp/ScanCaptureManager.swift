@@ -50,6 +50,7 @@ final class ScanCaptureManager: NSObject, ObservableObject {
     private let imageWriter: ARFrameImageWriter
     private let maskRasterizer = CaptureMaskRasterizer()
     private let maskCoordinateMapper = CaptureMaskCoordinateMapper()
+    private var maskCache = CaptureMaskCache()
     private let videoRecorder = ARFrameVideoRecorder()
     private let motionRecorder = MotionCaptureRecorder()
     private let captureQueue = DispatchQueue(label: "ScannerApp.ScanCaptureManager.capture")
@@ -539,10 +540,11 @@ final class ScanCaptureManager: NSObject, ObservableObject {
                 imageWidth: savedImage.width,
                 imageHeight: savedImage.height
             )
-            let pngData = try maskRasterizer.pngData(
+            let pngData = try maskCache.pngData(
                 for: imagePolygon,
                 width: savedImage.width,
-                height: savedImage.height
+                height: savedImage.height,
+                draw: maskRasterizer.pngData
             )
             try packageWriter.saveCaptureMask(
                 pngData,

@@ -80,6 +80,37 @@ enum CaptureMaskRasterizerError: Error, Equatable {
     case pngEncodingFailed
 }
 
+/// Reuses encoded masks. All photos in a scan share one outline and come in one or two
+/// sizes, so drawing and encoding a full-size mask for each repeats the same work.
+struct CaptureMaskCache {
+    private struct Mask {
+        let polygon: [NormalizedMaskPoint]
+        let width: Int
+        let height: Int
+        let png: Data
+    }
+
+    private var masks: [Mask] = []
+
+    /// Returns the mask made earlier for exactly this outline and size, or calls `draw`.
+    mutating func pngData(
+        for polygon: [NormalizedMaskPoint],
+        width: Int,
+        height: Int,
+        draw: ([NormalizedMaskPoint], Int, Int) throws -> Data
+    ) rethrows -> Data {
+        if let mask = masks.first(where: {
+            $0.width == width && $0.height == height && $0.polygon == polygon
+        }) {
+            return mask.png
+        }
+        let png = try draw(polygon, width, height)
+        if masks.count == 4 { masks.removeFirst() }
+        masks.append(Mask(polygon: polygon, width: width, height: height, png: png))
+        return png
+    }
+}
+
 /// Converts a normalized keep polygon into an 8-bit grayscale PNG.
 /// White pixels are reconstructed; black pixels are excluded.
 struct CaptureMaskRasterizer {
