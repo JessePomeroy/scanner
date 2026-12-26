@@ -134,9 +134,9 @@ def stage_openmvs_texture_masks(mask_dir: Path, image_dir: Path) -> MaskValidati
         ) as output:
             temporary = Path(output.name)
             with source.open("rb") as input_file:
+                # No need to wait for the disk: these copies are only read by the next
+                # command, and a job cut off by a crash is never picked up from here.
                 shutil.copyfileobj(input_file, output, length=1024 * 1024)
-            output.flush()
-            os.fsync(output.fileno())
         try:
             os.replace(temporary, destination)
         except BaseException:
