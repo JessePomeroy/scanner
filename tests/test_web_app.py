@@ -8,7 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from PIL import Image
@@ -144,6 +144,26 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(response.media_type, "image/png")
         with Image.open(BytesIO(response.body)) as image:
             self.assertEqual((image.size, image.mode), ((128, 128), "RGBA"))
+
+    def test_model_picture_is_webp_only_for_a_browser_that_takes_it(self):
+        self.paused()
+        photo = self.main.get_scan_thumbnail("job", max_size=64, accept="image/webp,*/*")
+        self.assertEqual(photo.media_type, "image/jpeg")
+        self.finish()
+        picture = Image.new("RGBA", (300, 300))
+        picture.paste((200, 80, 40, 255), (100, 100, 300, 300))
+        picture.save(next(self.main.COMPLETED_DIR.glob("job/*/exports/model/preview.png")))
+        for accept, expected in ((None, "png"), ("*/*", "png"), ("image/png,*/*;q=0.8", "png"),
+                                 ("image/avif,image/webp,image/apng,*/*;q=0.8", "webp")):
+            with self.subTest(accept=accept):
+                response = self.main.get_scan_thumbnail("job", max_size=128, accept=accept)
+                self.assertEqual((response.media_type, response.headers["vary"]), (f"image/{expected}", "Accept"))
+                with Image.open(BytesIO(response.body)) as image:
+                    self.assertEqual((image.format, image.size, image.mode), (expected.upper(), (128, 128), "RGBA"))
+                    self.assertEqual((image.getpixel((5, 5))[3], image.getpixel((90, 90))[3]), (0, 255))
+        with patch.dict(Image.SAVE, {"WEBP": Mock(side_effect=OSError("no WebP in this Pillow"))}):
+            response = self.main.get_scan_thumbnail("job", max_size=128, accept="image/webp")
+        self.assertEqual(response.media_type, "image/png")
 
     def test_delete_removes_upload_workspace_and_record_but_keeps_the_library_copy(self):
         from fastapi import HTTPException
