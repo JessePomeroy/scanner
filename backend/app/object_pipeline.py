@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,8 +15,9 @@ from time import perf_counter
 from typing import Callable, Literal
 
 from app.colmap_runner import (
-    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, build_colmap_dense_commands, prepare_colmap_output_directories,
-    prepare_colmap_sparse_execution, record_colmap_intake, restore_colmap_photo_pixels,
+    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, SMALL_COPIES_PREFIX, build_colmap_dense_commands,
+    prepare_colmap_output_directories, prepare_colmap_sparse_execution,
+    record_colmap_intake, restore_colmap_photo_pixels,
 )
 from app.heavy_work import guarded, native_kwargs
 from app.mask_authoring import load_mask_authoring_plan, single_box_selection
@@ -51,6 +53,12 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
     "detail": ObjectPreset(3200, 1920, 1_000_000, 3_000_000, 2700),
 }
 
+
+# Finding features in small photo copies takes seconds. If it stalls, stop it while
+# there is still time to start over with the full-size photos.
+SMALL_COPIES_TIME_LIMIT = 300
+# The most a photo's features can take up in COLMAP's database, with a little to spare.
+FEATURE_BYTES_PER_PHOTO = 1_500_000
 
 # The mapper splits its own work over four threads. Left alone, the math libraries
 # under it also start one thread per CPU core for thousands of tiny matrices, which
@@ -145,8 +153,8 @@ def reconstruct_object(
     }
 
     def execute(phase: str, command: list[str], cwd: Path = root,
-                environment: dict[str, str] | None = None) -> None:
-        remaining = deadline-perf_counter()
+                environment: dict[str, str] | None = None, until: float = deadline) -> None:
+        remaining = until-perf_counter()
         if remaining <= 0:
             raise TimeoutError("Object reconstruction exceeded its time limit")
         step = _PHASE_STEPS.get("features" if phase.startswith("features-") else Path(phase).name)
@@ -174,21 +182,45 @@ def reconstruct_object(
 
     colmap = ColmapConfig(matcher="exhaustive_matcher", use_gpu=True)
     prepare_colmap_output_directories(root)
-    notify(step_message(2))
-    photos_started = perf_counter()
-    with tempfile.TemporaryDirectory(dir=root, prefix=".feature-photos.") as reduced:
-        try:
-            sparse, groups = prepare_colmap_sparse_execution(
-                root, colmap, reduced_photos=Path(reduced), threads=4, timeout_seconds=deadline-perf_counter())
-        except TimeoutError as error:
-            raise TimeoutError("Object photo preparation exceeded the reconstruction time limit") from error
-        package.record_processing_step("photo_preparation", {"elapsed_seconds":perf_counter()-photos_started})
+
+    def find_features(small_copies: Path | None = None) -> tuple[list[list[str]], dict[str, list[str]]]:
+        """Check the photos and store their features and cameras in original pixels."""
+        notify(step_message(2))
+        phase, options, until = "features-full-size", {}, deadline
+        if small_copies is not None:
+            phase, until = "features", min(deadline, perf_counter()+SMALL_COPIES_TIME_LIMIT)
+            options = {"reduced_photos":small_copies, "threads":4, "timeout_seconds":until-perf_counter()}
+        photos_started = perf_counter()
+        sparse, groups = prepare_colmap_sparse_execution(root, colmap, **options)
+        photo_preparation["elapsed_seconds"] = perf_counter()-photos_started
+        package.record_processing_step("photo_preparation", photo_preparation)
         for index, command in enumerate(sparse[:-2]):
-            execute(f"features-{index+1}", command + ["--FeatureExtraction.num_threads","4",
+            execute(f"{phase}-{index+1}", command + ["--FeatureExtraction.num_threads","4",
                     "--FeatureExtraction.max_image_size",str(FEATURE_IMAGE_MAX_SIZE),
-                    "--SiftExtraction.max_num_features","4096"])
-    restore_colmap_photo_pixels(root, groups)
-    record_colmap_intake(root, groups, colmap)
+                    "--SiftExtraction.max_num_features","4096"], until=until)
+        if small_copies is not None:
+            restore_colmap_photo_pixels(root, groups)
+        record_colmap_intake(root, groups, colmap)
+        return sparse, groups
+
+    photo_preparation: dict[str, object] = {"features_from":"small_copies"}
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix=SMALL_COPIES_PREFIX) as small_copies:
+            sparse, groups = find_features(Path(small_copies))
+    except Exception as error:
+        if perf_counter() >= deadline:
+            raise TimeoutError("Object features exceeded the reconstruction time limit") from error
+        # A stop signal reaches COLMAP too. Starting over would only hold up the stop.
+        if commands and commands[-1].get("returncode") in (-signal.SIGTERM, -signal.SIGINT):
+            raise
+        for name in ("database.db", "database.db-wal", "database.db-shm"):
+            (root/name).unlink(missing_ok=True)
+        if shutil.disk_usage(root).free < report.image_count*FEATURE_BYTES_PER_PHOTO:
+            raise RuntimeError("The disk is full; free some space and submit the scan again") from error
+        # Small copies only save time, so start over from the photos themselves.
+        photo_preparation.update(features_from="full_size_photos", small_copies_error=str(error) or repr(error))
+        package.record_processing_step("photo_preparation", photo_preparation)
+        sparse, groups = find_features()
     execute("matching", sparse[-2] + ["--FeatureMatching.num_threads","4"])
     execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0",
             "--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
