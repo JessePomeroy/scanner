@@ -29,6 +29,7 @@ final class ScanPackageWriter {
     private let metadataWriter: MetadataWriter
     private let publishArchive: (URL, URL) throws -> Void
     private let cloneArchive: (URL, URL) throws -> Void
+    private let checkArchive: (URL) throws -> Void
 
     init(
         rootDirectory: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -36,6 +37,7 @@ final class ScanPackageWriter {
         fileManager: FileManager = .default,
         metadataWriter: MetadataWriter = MetadataWriter(),
         cloneArchive: @escaping (URL, URL) throws -> Void = ScanPackageWriter.cloneArchiveCopyOnWrite,
+        checkArchive: @escaping (URL) throws -> Void = ScanPackageWriter.checkFinishedArchive,
         publishArchive: @escaping (URL, URL) throws -> Void = ScanPackageWriter.publishArchiveAtomically
     ) {
         self.rootDirectory = rootDirectory
@@ -43,6 +45,7 @@ final class ScanPackageWriter {
         self.metadataWriter = metadataWriter
         self.publishArchive = publishArchive
         self.cloneArchive = cloneArchive
+        self.checkArchive = checkArchive
     }
 
     @discardableResult
@@ -178,18 +181,56 @@ final class ScanPackageWriter {
         }
 
         return try publishNewArchive(for: scanDirectory) { temporaryURL, _ in
-            try ZipArchiveWriter(fileManager: fileManager).writeArchive(
-                sourceDirectory: scanDirectory,
-                destinationURL: temporaryURL
-            )
+            let archiveWriter = ZipArchiveWriter(fileManager: fileManager)
+            do {
+                try archiveWriter.writeArchive(
+                    sourceDirectory: scanDirectory,
+                    destinationURL: temporaryURL
+                )
+                try checkArchive(temporaryURL)
+            } catch where !wouldFailAgain(error) {
+                try? fileManager.removeItem(at: temporaryURL)
+                recordZipFallback(after: error, in: scanDirectory)
+                try archiveWriter.writeArchive(
+                    sourceDirectory: scanDirectory,
+                    destinationURL: temporaryURL,
+                    checksumFirst: true
+                )
+            }
         }
+    }
+
+    /// Limits, a full disk and a missing file stop either way of writing the ZIP.
+    private func wouldFailAgain(_ error: Error) -> Bool {
+        if error is ScanPackageWriterError { return true }
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain,
+           [CocoaError.fileWriteOutOfSpace, .fileReadNoSuchFile, .fileNoSuchFile]
+               .contains(CocoaError.Code(rawValue: error.code)) {
+            return true
+        }
+        let cause = (error.userInfo[NSUnderlyingErrorKey] as? Error).map { $0 as NSError } ?? error
+        return cause.domain == NSPOSIXErrorDomain
+            && [ENOSPC, EDQUOT, ENOENT].contains(Int32(cause.code))
+    }
+
+    /// Travels inside the ZIP, so the scan itself says how it was written.
+    private func recordZipFallback(after error: Error, in scanDirectory: URL) {
+        let reason = error as NSError
+        let record = ["zip_writer": "checksum_first", "reason": "\(reason.domain) \(reason.code)"]
+        guard let data = try? JSONEncoder().encode(record) else { return }
+        try? data.write(
+            to: scanDirectory.appendingPathComponent("metadata/zip_fallback.json"),
+            options: .atomic
+        )
     }
 
     /// Brings the scan ZIP up to date after `changedFile` alone was added or rewritten.
     ///
-    /// Works on a copy-on-write clone, so the photos and video are neither read nor
-    /// copied. If the clone is not possible, or the ZIP is not exactly what this app
-    /// would have written for the rest of the folder, the whole ZIP is written again.
+    /// Works on a copy-on-write clone, so the photos and video are not copied again. If
+    /// the clone is not possible, the ZIP is not exactly what this app would have written
+    /// for the rest of the folder, or anything inside it is damaged, the whole ZIP is
+    /// written again from the folder.
     @discardableResult
     func updateScanZip(at scanDirectory: URL, changedFile: URL) throws -> URL {
         do {
@@ -199,7 +240,7 @@ final class ScanPackageWriter {
                 )
                 guard values.isRegularFile == true,
                       let archiveDate = values.contentModificationDate else {
-                    throw ZipArchiveWriter.UpdateError.unexpectedArchive
+                    throw ZipArchiveWriter.ArchiveError.unexpectedArchive
                 }
                 try cloneArchive(destinationURL, temporaryURL)
                 try ZipArchiveWriter(fileManager: fileManager).updateArchive(
@@ -208,6 +249,7 @@ final class ScanPackageWriter {
                     sourceDirectory: scanDirectory,
                     changedFile: changedFile
                 )
+                try checkArchive(temporaryURL)
             }
         } catch {
             return try zipScanFolder(at: scanDirectory)
@@ -237,6 +279,10 @@ final class ScanPackageWriter {
         }
 
         return destinationURL
+    }
+
+    static func checkFinishedArchive(_ archiveURL: URL) throws {
+        try ZipArchiveWriter(fileManager: .default).checkArchive(at: archiveURL)
     }
 
     private static func cloneArchiveCopyOnWrite(_ sourceURL: URL, _ cloneURL: URL) throws {
@@ -278,7 +324,7 @@ final class ScanPackageWriter {
 }
 
 private struct ZipArchiveWriter {
-    enum UpdateError: Error {
+    enum ArchiveError: Error {
         case unexpectedArchive
     }
 
@@ -297,7 +343,13 @@ private struct ZipArchiveWriter {
         self.fileManager = fileManager
     }
 
-    func writeArchive(sourceDirectory: URL, destinationURL: URL) throws {
+    /// `checksumFirst` reads every file twice, with code independent of the faster way: the
+    /// writer used when a ZIP made the faster way fails.
+    func writeArchive(
+        sourceDirectory: URL,
+        destinationURL: URL,
+        checksumFirst: Bool = false
+    ) throws {
         let entries = try archiveURLs(for: sourceDirectory)
         var centralDirectoryEntries: [Entry] = []
         var archiveOffset: UInt32 = 0
@@ -313,19 +365,28 @@ private struct ZipArchiveWriter {
 
         for url in entries {
             let isDirectory = try resourceIsDirectory(url)
+            let path = relativeArchivePath(
+                for: url,
+                isDirectory: isDirectory,
+                sourceDirectory: sourceDirectory
+            )
             centralDirectoryEntries.append(
-                try writeEntry(
-                    url,
-                    path: relativeArchivePath(
-                        for: url,
+                try checksumFirst
+                    ? writeEntryChecksumFirst(
+                        url,
+                        path: path,
                         isDirectory: isDirectory,
-                        sourceDirectory: sourceDirectory
-                    ),
-                    isDirectory: isDirectory,
-                    to: archive,
-                    offset: &archiveOffset,
-                    buffer: buffer
-                )
+                        to: archive,
+                        offset: &archiveOffset
+                    )
+                    : writeEntry(
+                        url,
+                        path: path,
+                        isDirectory: isDirectory,
+                        to: archive,
+                        offset: &archiveOffset,
+                        buffer: buffer
+                    )
             )
         }
 
@@ -361,7 +422,7 @@ private struct ZipArchiveWriter {
         }
 
         var unmatched = Dictionary(entries.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        guard unmatched.count == entries.count else { throw UpdateError.unexpectedArchive }
+        guard unmatched.count == entries.count else { throw ArchiveError.unexpectedArchive }
         for url in try archiveURLs(for: sourceDirectory) {
             let values = try url.resourceValues(
                 forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
@@ -374,16 +435,16 @@ private struct ZipArchiveWriter {
             if path == changedPath { continue }
             guard let entry = unmatched.removeValue(forKey: path),
                   entry.isDirectory == (values.isDirectory == true) else {
-                throw UpdateError.unexpectedArchive
+                throw ArchiveError.unexpectedArchive
             }
             if entry.isDirectory { continue }
             guard values.fileSize == Int(entry.uncompressedSize),
                   let modified = values.contentModificationDate,
                   modified <= archiveDate else {
-                throw UpdateError.unexpectedArchive
+                throw ArchiveError.unexpectedArchive
             }
         }
-        guard unmatched.isEmpty else { throw UpdateError.unexpectedArchive }
+        guard unmatched.isEmpty else { throw ArchiveError.unexpectedArchive }
 
         try archive.truncate(atOffset: UInt64(archiveOffset))
         try archive.seek(toOffset: UInt64(archiveOffset))
@@ -404,13 +465,38 @@ private struct ZipArchiveWriter {
         try archive.synchronize()
     }
 
+    /// Reads a finished archive back. Throws unless every header is as this writer makes
+    /// them and every file still matches its checksum.
+    func checkArchive(at archiveURL: URL) throws {
+        let archive = try FileHandle(forReadingFrom: archiveURL)
+        defer {
+            try? archive.close()
+        }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1024 * 1024, alignment: 16)
+        defer { buffer.deallocate() }
+
+        for entry in try readEntries(from: archive).0 {
+            let headerSize = 30 + entry.path.utf8.count
+            try archive.seek(toOffset: UInt64(entry.localHeaderOffset) + UInt64(headerSize))
+            var crc = crc32(0, nil, 0)
+            var size = 0
+            try readChunks(from: archive, limit: Int(entry.uncompressedSize), buffer: buffer) { chunk in
+                crc = crc32(crc, chunk.bindMemory(to: UInt8.self).baseAddress, uInt(chunk.count))
+                size += chunk.count
+            }
+            guard size == Int(entry.uncompressedSize), UInt32(crc) == entry.crc32 else {
+                throw ArchiveError.unexpectedArchive
+            }
+        }
+    }
+
     /// Reads back the entries and central directory offset, accepting only the exact
     /// headers this writer produces, in order and within the file.
     private func readEntries(from archive: FileHandle) throws -> ([Entry], UInt32) {
         func read(_ count: Int, at offset: UInt64) throws -> Data {
             try archive.seek(toOffset: offset)
             guard let data = try archive.read(upToCount: count), data.count == count else {
-                throw UpdateError.unexpectedArchive
+                throw ArchiveError.unexpectedArchive
             }
             return data
         }
@@ -418,7 +504,7 @@ private struct ZipArchiveWriter {
         let endRecordSize: UInt64 = 22
         let archiveSize = try archive.seekToEnd()
         guard archiveSize > endRecordSize, archiveSize <= UInt64(UInt32.max) else {
-            throw UpdateError.unexpectedArchive
+            throw ArchiveError.unexpectedArchive
         }
         let endRecord = try read(Int(endRecordSize), at: archiveSize - endRecordSize)
         let directorySize = endRecord.littleEndianUInt32(at: 12)
@@ -426,7 +512,7 @@ private struct ZipArchiveWriter {
         guard directorySize > 0,
               directorySize <= 16 * 1024 * 1024,
               UInt64(directoryOffset) + UInt64(directorySize) + endRecordSize == archiveSize else {
-            throw UpdateError.unexpectedArchive
+            throw ArchiveError.unexpectedArchive
         }
 
         let directory = try read(Int(directorySize), at: UInt64(directoryOffset))
@@ -434,12 +520,12 @@ private struct ZipArchiveWriter {
         var position = 0
         var previousEnd: UInt64 = 0
         while position < directory.count {
-            guard directory.count - position >= 46 else { throw UpdateError.unexpectedArchive }
+            guard directory.count - position >= 46 else { throw ArchiveError.unexpectedArchive }
             let pathLength = Int(directory.littleEndianUInt32(at: position + 28) & 0xffff)
             let headerEnd = position + 46 + pathLength
             guard headerEnd <= directory.count,
                   let path = String(data: directory[(position + 46)..<headerEnd], encoding: .utf8) else {
-                throw UpdateError.unexpectedArchive
+                throw ArchiveError.unexpectedArchive
             }
             let entry = Entry(
                 path: path,
@@ -461,7 +547,7 @@ private struct ZipArchiveWriter {
                   entryEnd <= UInt64(directoryOffset),
                   try centralDirectoryHeader(for: entry) == directory[position..<headerEnd],
                   try read(localHeader.count, at: localOffset) == localHeader else {
-                throw UpdateError.unexpectedArchive
+                throw ArchiveError.unexpectedArchive
             }
             entries.append(entry)
             previousEnd = entryEnd
@@ -473,7 +559,7 @@ private struct ZipArchiveWriter {
             centralDirectorySize: directorySize,
             centralDirectoryOffset: directoryOffset
         )
-        guard endRecord == expectedEndRecord else { throw UpdateError.unexpectedArchive }
+        guard endRecord == expectedEndRecord else { throw ArchiveError.unexpectedArchive }
         return (entries, directoryOffset)
     }
 
@@ -510,6 +596,43 @@ private struct ZipArchiveWriter {
             try archive.seek(toOffset: UInt64(localHeaderOffset) + 14)
             try archive.write(contentsOf: checksumAndSizes)
             try archive.seek(toOffset: UInt64(offset))
+        }
+
+        return Entry(
+            path: path,
+            crc32: crc,
+            compressedSize: fileSize,
+            uncompressedSize: fileSize,
+            localHeaderOffset: localHeaderOffset,
+            isDirectory: isDirectory
+        )
+    }
+
+    private func writeEntryChecksumFirst(
+        _ url: URL,
+        path: String,
+        isDirectory: Bool,
+        to archive: FileHandle,
+        offset: inout UInt32
+    ) throws -> Entry {
+        let localHeaderOffset = offset
+        let fileSize = isDirectory ? 0 : try uint32FileSize(url)
+        let crc = isDirectory ? 0 : try CRC32.checksum(fileAt: url)
+        let header = localFileHeader(
+            encodedPath: try encodedArchivePath(path),
+            crc: crc,
+            fileSize: fileSize
+        )
+        try write(header, to: archive, offset: &offset)
+
+        if !isDirectory {
+            let source = try FileHandle(forReadingFrom: url)
+            defer {
+                try? source.close()
+            }
+            while let data = try source.read(upToCount: 1024 * 1024), !data.isEmpty {
+                try write(data, to: archive, offset: &offset)
+            }
         }
 
         return Entry(
@@ -634,13 +757,36 @@ private struct ZipArchiveWriter {
         defer {
             try? source.close()
         }
-        guard let bytes = buffer.baseAddress else { return 0 }
 
         var crc = crc32(0, nil, 0)
-        while true {
-            // One reused buffer keeps memory flat; FileHandle.read would return a new
-            // autoreleased block for every megabyte.
-            let count = read(source.fileDescriptor, bytes, buffer.count)
+        try readChunks(from: source, buffer: buffer) { chunk in
+            crc = crc32(crc, chunk.bindMemory(to: UInt8.self).baseAddress, uInt(chunk.count))
+            guard let bytes = chunk.baseAddress else { return }
+            try write(
+                Data(
+                    bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes),
+                    count: chunk.count,
+                    deallocator: .none
+                ),
+                to: archive,
+                offset: &offset
+            )
+        }
+
+        return UInt32(crc)
+    }
+
+    /// Reads to the end of the file, or `limit` bytes. One reused buffer keeps memory flat;
+    /// FileHandle.read would return a new autoreleased block for every megabyte.
+    private func readChunks(
+        from file: FileHandle,
+        limit: Int = .max,
+        buffer: UnsafeMutableRawBufferPointer,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        var remaining = limit
+        while remaining > 0 {
+            let count = read(file.fileDescriptor, buffer.baseAddress, min(buffer.count, remaining))
             if count < 0 {
                 if errno == EINTR { continue }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -649,15 +795,9 @@ private struct ZipArchiveWriter {
                 break
             }
 
-            crc = crc32(crc, bytes.assumingMemoryBound(to: UInt8.self), uInt(count))
-            try write(
-                Data(bytesNoCopy: bytes, count: count, deallocator: .none),
-                to: archive,
-                offset: &offset
-            )
+            remaining -= count
+            try body(UnsafeRawBufferPointer(rebasing: buffer[..<count]))
         }
-
-        return UInt32(crc)
     }
 
     private func uint32FileSize(_ url: URL) throws -> UInt32 {
@@ -721,6 +861,36 @@ private struct ZipArchiveWriter {
     private func resourceIsDirectory(_ url: URL) throws -> Bool {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey])
         return values.isDirectory == true
+    }
+}
+
+private enum CRC32 {
+    private static let table: [UInt32] = (0..<256).map { index in
+        var value = UInt32(index)
+        for _ in 0..<8 {
+            if value & 1 == 1 {
+                value = 0xedb88320 ^ (value >> 1)
+            } else {
+                value >>= 1
+            }
+        }
+        return value
+    }
+
+    static func checksum(fileAt url: URL) throws -> UInt32 {
+        let file = try FileHandle(forReadingFrom: url)
+        defer {
+            try? file.close()
+        }
+
+        var crc: UInt32 = 0xffffffff
+        while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty {
+            for byte in data {
+                crc = table[Int((crc ^ UInt32(byte)) & 0xff)] ^ (crc >> 8)
+            }
+        }
+
+        return crc ^ 0xffffffff
     }
 }
 
