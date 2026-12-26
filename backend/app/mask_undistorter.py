@@ -16,6 +16,7 @@ from typing import Callable
 
 import numpy as np
 
+from app.heavy_work import native_kwargs
 from app.mask_processor import MaskValidationResult, map_photos, validate_openmvs_masks
 
 
@@ -339,4 +340,5 @@ def _export_colmap_model(source: Path, output: Path, executable: str) -> None:
             "TXT",
         ],
         check=True,
+        **native_kwargs(),
     )

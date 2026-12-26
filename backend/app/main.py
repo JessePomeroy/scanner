@@ -15,7 +15,7 @@ from threading import Thread, current_thread, main_thread
 from typing import Annotated, BinaryIO, Iterator, Literal
 from urllib.parse import quote
 import uuid
-from time import monotonic, perf_counter, time_ns
+from time import monotonic, perf_counter
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -32,17 +32,19 @@ from app.artifacts import (
 )
 from app.colmap_runner import ColmapConfig, run_colmap_dense_pipeline, run_colmap_pipeline
 from app.density_budget import inspect_ply_point_budget
-from app.job_recovery import reconcile_interrupted_jobs
+from app.job_recovery import rebuild_damaged_records, reconcile_interrupted_jobs
 from app.heavy_work import (
     HeavyWorkBusy,
     HeavyWorkUnavailable,
     Reservation,
+    end_abandoned_tools,
+    end_running_tools,
     freed_count,
     heavy_work,
     reserve_heavy_work,
     wait_for_admission,
 )
-from app.job_line import JobLine, Turn
+from app.job_line import JobLine
 from app.jobs import InvalidScanIDError, JobClaimError, JobStore
 from app.mask_undistorter import convert_capture_mask_set
 from app.mask_generator import MaskGenerationError, generate_mask_proposals
@@ -120,8 +122,11 @@ from app.retro_style import RetroStyle, TRIANGLE_BUDGETS
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    job_line.closed = False
+    jobs.claim_folder()
+    job_line.open()
     close_job_line_on_stop_signal()
+    end_abandoned_tools(str(BASE_DIR.resolve()))
+    rebuild_damaged_records(jobs, processing_dir=PROCESSING_DIR, completed_dir=COMPLETED_DIR)
     recover_uploads()
     queued = queued_object_jobs()
     reconcile_interrupted_jobs(
@@ -132,14 +137,16 @@ async def lifespan(_: FastAPI):
         queued=set(queued),
     )
     # Everyone joins the line before anyone starts, so the order survives a restart.
-    turns = {scan_id: join_job_line(scan_id) for scan_id in queued}
+    job_line.join(*queued)
     for scan_id, options in queued.items():
-        start_object_job(scan_id, options, turns[scan_id])
+        start_object_job(scan_id, options)
     yield
-    job_line.closed = True
+    job_line.close()
+    await run_in_threadpool(end_running_tools)
     # Give the running job a moment to record how it ended or finish publishing.
     if await run_in_threadpool(job_line.running.acquire, timeout=STOP_GRACE_SECONDS):
         job_line.running.release()
+    jobs.release_folder()
 
 
 app = FastAPI(title="3D Scan Reconstruction Backend", lifespan=lifespan)
@@ -155,7 +162,7 @@ for directory in [INCOMING_DIR, PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR, JOBS_
     directory.mkdir(parents=True, exist_ok=True)
 
 jobs = JobStore(JOBS_DIR)
-job_line = JobLine()
+job_line = JobLine(lambda order: jobs.save_line(order))
 # Inside incoming, so a finished upload is moved there without copying.
 uploads = ResumableUploads(INCOMING_DIR / "resumable")
 
@@ -403,7 +410,7 @@ def recover_uploads() -> None:
     for upload_id in uploads.remove_abandoned():
         try:
             record = jobs.read(upload_id)
-        except KeyError:
+        except (KeyError, ValueError):
             continue
         if record.status == "received":
             # Stopped before the ZIP was moved: undo, so the client can finish again.
@@ -1034,8 +1041,9 @@ def _stage_object_job(scan_id: str, prepared: PreparedUpload, options: ObjectBox
 
 
 def queued_object_jobs() -> dict[str, ObjectBoxOptions]:
-    """Find jobs that had their box and were only waiting for the computer."""
+    """Find jobs that had their box and were only waiting for the computer, in line order."""
     queued: dict[str, ObjectBoxOptions] = {}
+    submitted: dict[str, int] = {}
     for record in jobs.list_active():
         if record.status != "processing" or record.stage not in ("validating", "reconstructing"):
             continue
@@ -1043,21 +1051,15 @@ def queued_object_jobs() -> dict[str, ObjectBoxOptions]:
         if workspace.is_symlink() or not workspace.is_dir():
             continue
         try:
-            queued[record.scan_id] = load_object_box_checkpoint(find_scan_root(workspace), "queued")
-        except (ObjectBoxError, ScanValidationError):
+            scan_root = find_scan_root(workspace)
+            queued[record.scan_id] = load_object_box_checkpoint(scan_root, "queued")
+            submitted[record.scan_id] = object_box_checkpoint_time(scan_root)
+        except (OSError, ObjectBoxError, ScanValidationError):
             continue
-    return queued
-
-
-def join_job_line(scan_id: str) -> Turn:
-    """Take a place by when the box was submitted, which the checkpoint records."""
-    try:
-        submitted = object_box_checkpoint_time(find_scan_root(PROCESSING_DIR / scan_id))
-    except (OSError, ScanValidationError):
-        submitted = time_ns()
-    turn = (submitted, scan_id)
-    job_line.join(turn)
-    return turn
+    # File times only place jobs the saved order does not know; the clock may have moved.
+    place = {scan_id: index for index, scan_id in enumerate(jobs.load_line())}
+    return dict(sorted(queued.items(), key=lambda job: (
+        place.get(job[0], len(place)), submitted.get(job[0], 0), job[0])))
 
 
 def close_job_line_on_stop_signal() -> None:
@@ -1074,47 +1076,54 @@ def close_job_line_on_stop_signal() -> None:
             continue
 
         def handler(number, frame, server_handler=server_handler):
-            job_line.closed = True
+            job_line.close()
             server_handler(number, frame)
 
         signal.signal(number, handler)
 
 
-def start_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = None) -> Thread:
+def start_object_job(scan_id: str, options: ObjectBoxOptions) -> Thread:
     """Run the job on its own thread: a job in line must not use up a request thread."""
-    thread = Thread(target=run_object_job, args=(scan_id, options, turn),
+    job_line.join(scan_id)
+    thread = Thread(target=run_object_job, args=(scan_id, options),
                     name=f"object-job-{scan_id}", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError:
+        job_line.leave(scan_id)  # Out of threads: queued for the next start, not in the way.
+        raise
     return thread
 
 
-def run_object_job(scan_id: str, options: ObjectBoxOptions, turn: Turn | None = None) -> None:
+def run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
     """Wait in line for the shared admission, then reconstruct. One heavy job runs at a time."""
-    if turn is None:
-        turn = join_job_line(scan_id)
+    job_line.join(scan_id)
     try:
-        reservation = _wait_for_turn(scan_id, turn)
+        reservation = _wait_for_turn(scan_id)
+        job_line.admitted()
+        with job_line.running:
+            if job_line.closed:
+                reservation.close()
+                return
+            reservation.run(_run_object_job, scan_id, options)
     except HeavyWorkBusy as error:
-        record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
-        return
+        if not job_line.closed:
+            record_processing_failure(scan_id, PROCESSING_DIR / scan_id, error)
     finally:
-        # Admitted, failed or crashed: never hold up the jobs behind.
-        job_line.leave(turn)
-    with job_line.running:
-        if job_line.closed:
-            reservation.close()
-            return
-        reservation.run(_run_object_job, scan_id, options)
+        # Finished, failed or crashed: never hold up the jobs behind.
+        job_line.leave(scan_id)
 
 
-def _wait_for_turn(scan_id: str, turn: Turn) -> Reservation:
+def _wait_for_turn(scan_id: str) -> Reservation:
     """Return the admission, or raise HeavyWorkBusy when waiting is over or pointless."""
     deadline = monotonic() + ADMISSION_WAIT_SECONDS
     announced = False
     waiting = HeavyWorkBusy("Scanner is busy: another model is ahead of this one.")
     while True:
+        if job_line.closed:
+            raise waiting  # Not recorded: the job stays queued for the next start.
         freed = freed_count()
-        if job_line.is_first(turn):
+        if job_line.may_ask(scan_id):
             try:
                 return reserve_heavy_work(f"API object reconstruction {scan_id}")
             except HeavyWorkUnavailable:
@@ -1126,17 +1135,20 @@ def _wait_for_turn(scan_id: str, turn: Turn) -> Reservation:
             raise waiting
         if not announced:
             reason = str(waiting).replace(" Wait for it to finish, then retry manually.", "")
-            jobs.update(
-                scan_id,
-                status="processing",
-                stage="reconstructing",
-                message=f"Waiting to start automatically. {reason}",
-            )
-            announced = True
-        if job_line.is_first(turn):
+            try:
+                jobs.update(
+                    scan_id,
+                    status="processing",
+                    stage="reconstructing",
+                    message=f"Waiting to start automatically. {reason}",
+                )
+                announced = True
+            except OSError:
+                pass  # A full disk must not cost the job its place; say it next time.
+        if job_line.is_first(scan_id):
             wait_for_admission(freed, min(ADMISSION_POLL_SECONDS, remaining))
         else:
-            job_line.wait_until_first(turn, deadline)
+            job_line.wait_until_first(scan_id, deadline)
 
 
 def _run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
