@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -97,6 +98,45 @@ class ObjectPipelineInputTests(unittest.TestCase):
     def test_time_limit_while_shrinking_photos_is_reported_and_cleans_up(self):
         self.fail_during_features((TimeoutError, "exceeded the reconstruction time limit"),
                                   patch("app.object_pipeline.prepare_colmap_sparse_execution", side_effect=TimeoutError))
+
+    def test_a_slow_phone_position_step_is_stopped_early_and_mapping_continues(self):
+        class Stop(Exception):
+            pass
+
+        limits, messages = [], []
+
+        def native(command, **kwargs):
+            limits.append(kwargs["timeout"])
+            if command == ["colmap", "point_triangulator"]:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return SimpleNamespace(returncode=0)
+
+        def align(scan_dir, mapper, fewer_corrections, execute, **options):
+            with self.assertRaises(TimeoutError):
+                execute("mapping-phone-points", ["colmap", "point_triangulator"], limit_seconds=5)
+            execute("mapping", mapper + fewer_corrections)
+            options["record"]({"method": "photos_alone"})
+            raise Stop
+
+        generation = SimpleNamespace(generator="fake", source_revision="r", frames=[], report_path="r", review_masks=[])
+        for name, options in {
+            "generate_mask_proposals": {"return_value": generation},
+            "accept_automatic_masks": {"return_value": {"state": "accepted"}},
+            "prepare_colmap_sparse_execution": {"return_value": ([["colmap", "matching"], ["colmap", "mapping"]], {})},
+            "record_colmap_intake": {}, "align_cameras": {"side_effect": align},
+            "subprocess.run": {"side_effect": native},
+        }.items():
+            self.enterContext(patch(f"app.object_pipeline.{name}", **options))
+        with self.assertRaises(Stop):
+            reconstruct_object(validate_and_report_scan(self.root), "preview", progress=messages.append)
+        steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
+        phases = [(item["phase"], item["state"]) for item in steps["automatic_object"]["commands"]]
+        self.assertEqual(phases, [("matching", "succeeded"), ("mapping-phone-points", "timed_out"),
+                                  ("mapping", "succeeded")])
+        self.assertEqual(limits[1], 5)
+        self.assertGreater(limits[2], 1000)
+        self.assertEqual(messages[-2:], ["Step 4 of 9: Working out camera positions."]*2)
+        self.assertEqual(steps["camera_alignment"]["method"], "photos_alone")
 
     def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
         frames = load_scan_metadata(self.root/"metadata").frames

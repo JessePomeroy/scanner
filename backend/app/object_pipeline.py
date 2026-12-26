@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import partial
 import math
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import tempfile
 from time import perf_counter
 from typing import Callable, Literal
 
+from app.camera_alignment import align_cameras
 from app.colmap_runner import (
     ColmapConfig, FEATURE_IMAGE_MAX_SIZE, build_colmap_dense_commands, prepare_colmap_output_directories,
     prepare_colmap_sparse_execution, record_colmap_intake, restore_colmap_photo_pixels,
@@ -74,7 +76,9 @@ OBJECT_STEPS = (
     "Making Blender files",
 )
 _PHASE_STEPS = {
-    "features": 2, "matching": 3, "mapping": 4, "undistortion": 5, "mask-camera-export": 5,
+    "features": 2, "matching": 3, "mapping": 4, "mapping-retry": 4, "mapping-phone-points": 4,
+    "mapping-phone-cameras": 4, "mapping-phone-new-points": 4, "mapping-phone-refine": 4,
+    "undistortion": 5, "mask-camera-export": 5,
     "undistortion-cameras": 5, "undistortion-colmap": 5,
     "InterfaceCOLMAP": 5, "DensifyPointCloud": 6, "ReconstructMesh": 7, "RefineMesh": 7,
     "TextureMesh": 8,
@@ -145,10 +149,12 @@ def reconstruct_object(
     }
 
     def execute(phase: str, command: list[str], cwd: Path = root,
-                environment: dict[str, str] | None = None) -> None:
+                environment: dict[str, str] | None = None, limit_seconds: float | None = None) -> None:
         remaining = deadline-perf_counter()
         if remaining <= 0:
             raise TimeoutError("Object reconstruction exceeded its time limit")
+        if limit_seconds is not None:
+            remaining = min(remaining, limit_seconds)
         step = _PHASE_STEPS.get("features" if phase.startswith("features-") else Path(phase).name)
         notify(step_message(step) if step is not None else f"Object reconstruction: {phase}.")
         record: dict[str, object] = {"phase":phase, "argv":command, "state":"running"}
@@ -190,12 +196,19 @@ def reconstruct_object(
     restore_colmap_photo_pixels(root, groups)
     record_colmap_intake(root, groups, colmap)
     execute("matching", sparse[-2] + ["--FeatureMatching.num_threads","4"])
-    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0",
-            "--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
-            "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
-            environment=MAPPING_ENVIRONMENT)
-    intake = record_colmap_intake(root, groups, colmap, include_registration=True)
-    if intake["registered_image_count"] < max(3, math.ceil(report.image_count*.8)):
+    minimum_photos = max(3, math.ceil(report.image_count*.8))
+
+    def aligned_photos() -> int:
+        return record_colmap_intake(root, groups, colmap, include_registration=True)["registered_image_count"]
+
+    align_cameras(
+        root, sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0"],
+        ["--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
+         "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
+        partial(execute, environment=MAPPING_ENVIRONMENT),
+        minimum_photos=minimum_photos, aligned_photos=aligned_photos,
+        record=partial(package.record_processing_step, "camera_alignment"))
+    if aligned_photos() < minimum_photos:
         raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
     undistort = build_colmap_dense_commands(root,colmap)[0] + [
         "--max_image_size",str(preset.prepared_image_max_size), "--num_threads","4"]
