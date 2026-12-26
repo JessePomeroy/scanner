@@ -611,19 +611,9 @@ class ObjectBoxAPITests(unittest.TestCase):
         self.assertEqual(order, ids)
 
     def test_restart_with_several_queued_jobs_keeps_their_order(self):
-        import asyncio
         ids = self.queue(5)
-        order = []
-
-        async def restart():
-            async with self.main.lifespan(self.main.app):
-                await asyncio.to_thread(self.wait_for, lambda: len(order) == len(ids))
-
-        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 60), patch.object(
-            self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
-        ):
-            asyncio.run(restart())
-        self.assertEqual(order, ids)
+        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 60):
+            self.assertEqual(self.restart_order(ids), ids)
         self.assertEqual(self.main.job_line._waiting, [])
 
     def restart_order(self, ids):
@@ -633,7 +623,8 @@ class ObjectBoxAPITests(unittest.TestCase):
 
         async def restart():
             async with self.main.lifespan(self.main.app):
-                await asyncio.to_thread(self.wait_for, lambda: len(order) == len(ids))
+                await asyncio.to_thread(
+                    self.wait_for, lambda: len(order) == len(ids) and not self.main.job_line._waiting)
 
         with patch.object(
             self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)

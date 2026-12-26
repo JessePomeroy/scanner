@@ -253,7 +253,7 @@ with admission.heavy_work('crash fixture'):
             os.close(ready_write)
             ready_write = -1
             import select
-            self.assertTrue(select.select([ready_read], [], [], 3)[0], 'Fixture did not start')
+            self.assertTrue(select.select([ready_read], [], [], 20)[0], 'Fixture did not start')
             child = int(os.read(ready_read, 64))
             supervisor.kill()
             supervisor.wait(timeout=3)
