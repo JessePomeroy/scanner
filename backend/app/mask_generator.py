@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import fcntl
+from functools import lru_cache
 import json
 import math
 import os
@@ -23,6 +24,7 @@ from app.mask_authoring import (
     MaskAuthoringRegion,
     load_mask_authoring_plan,
 )
+from app.mask_processor import map_photos
 from app.scan_metadata import FrameMetadata
 
 
@@ -138,10 +140,9 @@ class PolygonInterpolationMaskGenerator:
         masks_root.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(dir=masks_root, prefix=".proposed."))
         review_staging = Path(tempfile.mkdtemp(dir=masks_root, prefix=".review."))
-        generated: list[GeneratedMaskFrame] = []
-        review_masks: list[str] = []
         try:
-            for index, frame in enumerate(frames):
+            def write_mask(item: tuple[int, FrameMetadata]) -> GeneratedMaskFrame:
+                index, frame = item
                 regions, method, sources, confidence = self._regions_at(index, anchors, len(frames))
                 output_name = Path(frame.image).name + ".png"
                 output = staging / output_name
@@ -150,22 +151,23 @@ class PolygonInterpolationMaskGenerator:
                     regions,
                     frame.resolution,
                 )
-                generated.append(
-                    GeneratedMaskFrame(
-                        frame_id=frame.id,
-                        image=frame.image,
-                        mask=f"masks/proposed/{output_name}",
-                        confidence=confidence,
-                        method=method,
-                        source_frame_ids=sources,
-                        keep_fraction=keep_fraction,
-                        centroid=centroid,
-                        safety_dilation_pixels=dilation_pixels,
-                    )
+                return GeneratedMaskFrame(
+                    frame_id=frame.id,
+                    image=frame.image,
+                    mask=f"masks/proposed/{output_name}",
+                    confidence=confidence,
+                    method=method,
+                    source_frame_ids=sources,
+                    keep_fraction=keep_fraction,
+                    centroid=centroid,
+                    safety_dilation_pixels=dilation_pixels,
                 )
+
+            generated = map_photos(write_mask, enumerate(frames))
             blocking_issues, warnings = _evaluate_quality(generated)
             review_indices = _select_review_indices(generated)
-            for index in review_indices:
+
+            def write_review(index: int) -> str:
                 frame = generated[index]
                 output_name = Path(frame.mask).name
                 _write_review_preview(
@@ -173,7 +175,9 @@ class PolygonInterpolationMaskGenerator:
                     staging / output_name,
                     review_staging / output_name,
                 )
-                review_masks.append(f"masks/review/{output_name}")
+                return f"masks/review/{output_name}"
+
+            review_masks = map_photos(write_review, review_indices)
             report_path = scan_root / "metadata" / "mask_generation.json"
             result = MaskGenerationResult(
                 state="needs_correction" if blocking_issues else "awaiting_review",
@@ -244,9 +248,9 @@ class PolygonInterpolationMaskGenerator:
         right: MaskAuthoringRegion,
         alpha: float,
     ) -> MaskAuthoringRegion:
-        left_points = _resample_polygon(left.points, self.resampled_point_count)
-        right_points = _resample_polygon(right.points, self.resampled_point_count)
-        aligned_right = _align_polygon(left_points, right_points)
+        left_points, aligned_right = _matched_polygons(
+            left.points, right.points, self.resampled_point_count
+        )
         points = tuple(
             MaskAuthoringPoint(
                 x=left_point.x + (right_point.x - left_point.x) * alpha,
@@ -345,6 +349,35 @@ def _align_polygon(
     return best
 
 
+@lru_cache(maxsize=128)
+def _matched_polygons(
+    left: tuple[MaskAuthoringPoint, ...],
+    right: tuple[MaskAuthoringPoint, ...],
+    count: int,
+) -> tuple[tuple[MaskAuthoringPoint, ...], tuple[MaskAuthoringPoint, ...]]:
+    """Resample and align one drawn pair, shared by every photo between the two drawings."""
+    left_points = _resample_polygon(left, count)
+    return left_points, _align_polygon(left_points, _resample_polygon(right, count))
+
+
+def _widen(mask: np.ndarray, pixels: int) -> np.ndarray:
+    """Give each pixel the brightest value within ``pixels`` rows and columns.
+
+    Same result as Pillow's ``MaxFilter(2 * pixels + 1)``, which reads that whole
+    square again for every pixel: a minute for one 12-megapixel photo.
+    """
+    size = 2 * pixels + 1
+    for _ in range(2):  # Down the columns, then along the rows.
+        mask = np.pad(mask, ((pixels, pixels), (0, 0)))
+        covered = 1
+        while covered < size:
+            step = min(covered, size - covered)
+            mask = np.maximum(mask[:-step], mask[step:])
+            covered += step
+        mask = mask.T
+    return mask
+
+
 def _write_mask(
     path: Path,
     regions: tuple[MaskAuthoringRegion, ...],
@@ -362,16 +395,17 @@ def _write_mask(
         ]
         draw.polygon(polygon, fill=255 if region.operation == "keep" else 0)
     dilation_pixels = min(32, max(2, round(min(width, height) * 0.01)))
-    image = image.filter(ImageFilter.MaxFilter(dilation_pixels * 2 + 1))
-    image.save(path, format="PNG", optimize=False)
-    values = np.asarray(image, dtype=np.uint8) > 0
-    kept_y, kept_x = np.nonzero(values)
-    keep_fraction = float(values.mean())
+    widened = np.ascontiguousarray(_widen(np.asarray(image), dilation_pixels))
+    Image.fromarray(widened).save(path, format="PNG", optimize=False)
+    columns = np.count_nonzero(widened, axis=0)
+    rows = np.count_nonzero(widened, axis=1)
+    kept = int(columns.sum())
+    keep_fraction = kept / widened.size
     centroid = None
-    if kept_x.size:
+    if kept:
         centroid = (
-            float((kept_x.mean() + 0.5) / width),
-            float((kept_y.mean() + 0.5) / height),
+            float((columns @ np.arange(width) / kept + 0.5) / width),
+            float((rows @ np.arange(height) / kept + 0.5) / height),
         )
     return keep_fraction, centroid, dilation_pixels
 
