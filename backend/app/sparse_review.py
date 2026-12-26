@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from app.colmap_text import write_text_model
 from app.openmvs_runner import OpenMVSScopeMode
 from app.mask_profiles import MaskProfileName
 
@@ -125,7 +126,8 @@ def publish_sparse_review_checkpoint(
     cameras_path = scan_root / "sparse" / "cameras_preview.json"
     with tempfile.TemporaryDirectory(dir=scan_root / "sparse", prefix=".review-model.") as tmp:
         text_model = Path(tmp)
-        exporter(sparse_model, text_model)
+        if not write_text_model(sparse_model, text_model):
+            exporter(sparse_model, text_model)
         camera_payload = _camera_preview_payload(text_model / "images.txt")
     _write_json_atomic(cameras_path, camera_payload)
 
