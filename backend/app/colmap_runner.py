@@ -31,6 +31,9 @@ class ColmapConfig:
     single_camera_per_folder: bool = False
     use_gpu: bool = True
     geometric_consistency: bool = True
+    # COLMAP's own depth and dense/fused.ply. OpenMVS computes its own depth, so only
+    # a caller that uses the fused cloud needs these two very slow steps.
+    dense_stereo: bool = True
     feature_mask_path: Path | None = None
     stereo_fusion_mask_path: Path | None = None
 
@@ -131,6 +134,8 @@ def build_colmap_dense_commands(scan_dir: Path, config: ColmapConfig | None = No
         "--output_type",
         "COLMAP",
     ]
+    if not config.dense_stereo:
+        return [image_undistorter]
 
     patch_match_stereo = [
         config.executable,
@@ -508,7 +513,8 @@ def run_colmap_dense_pipeline(
     *,
     after_undistort: Callable[[], None] | None = None,
 ) -> Path:
-    """Run image undistortion, dense stereo, and dense point cloud fusion."""
+    """Straighten the photos, then unless turned off compute and fuse COLMAP's depth."""
+    config = config or ColmapConfig()
     scan_dir = scan_dir.resolve()
     prepare_colmap_output_directories(scan_dir)
 
@@ -517,6 +523,8 @@ def run_colmap_dense_pipeline(
         if index == 0 and after_undistort is not None:
             after_undistort()
 
+    if not config.dense_stereo:
+        return export_sparse_point_cloud(scan_dir, config)
     return scan_dir / "dense" / "fused.ply"
 
 

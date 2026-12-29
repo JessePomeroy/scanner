@@ -164,6 +164,10 @@ uploads = ResumableUploads(INCOMING_DIR / "resumable")
 OBJECT_UPLOAD_POLICY = os.environ.get("SCANNER_OBJECT_UPLOADS", "").strip().lower()
 if OBJECT_UPLOAD_POLICY not in ("", "one_box"):
     raise RuntimeError("SCANNER_OBJECT_UPLOADS must be unset or 'one_box'")
+# "on" also keeps COLMAP's own dense cloud, which adds hours to a Scene scan.
+COLMAP_DENSE_CLOUD = os.environ.get("SCANNER_COLMAP_DENSE_CLOUD", "").strip().lower()
+if COLMAP_DENSE_CLOUD not in ("", "on"):
+    raise RuntimeError("SCANNER_COLMAP_DENSE_CLOUD must be unset or 'on'")
 # Finished models are also copied here, one folder per scan. Unset: no copy.
 LIBRARY_DIR = (
     Path(os.environ["SCANNER_LIBRARY_DIR"]).expanduser().absolute()
@@ -1279,6 +1283,8 @@ def _process_scan(
         colmap_fusion_mask_path = (
             scan_root / "dense" / "colmap_masks" if masks_available else None
         )
+        # Without OpenMVS, the fused cloud is the result.
+        dense_stereo = COLMAP_DENSE_CLOUD == "on" or not run_openmvs
         mask_conversion = None
 
         def prepare_dense_masks() -> None:
@@ -1303,7 +1309,7 @@ def _process_scan(
                     "result": mask_conversion.as_dict(),
                 },
             )
-            if profile.colmap_stereo_fusion:
+            if profile.colmap_stereo_fusion and dense_stereo:
                 assert colmap_fusion_mask_path is not None
                 stage_colmap_fusion_masks(
                     dense_mask_path,
@@ -1320,6 +1326,7 @@ def _process_scan(
         )
         colmap_config = ColmapConfig(
             use_gpu=True,
+            dense_stereo=dense_stereo,
             feature_mask_path=(
                 capture_mask_path
                 if masks_available and profile.colmap_features
@@ -1327,7 +1334,7 @@ def _process_scan(
             ),
             stereo_fusion_mask_path=(
                 colmap_fusion_mask_path
-                if masks_available and profile.colmap_stereo_fusion
+                if masks_available and profile.colmap_stereo_fusion and dense_stereo
                 else None
             ),
         )
@@ -1352,6 +1359,7 @@ def _process_scan(
                 "output": str(colmap_output),
                 "mask_profile": profile.name,
                 "feature_masks": colmap_config.feature_mask_path is not None,
+                "dense_stereo": colmap_config.dense_stereo,
                 "stereo_fusion_masks": colmap_config.stereo_fusion_mask_path is not None,
             },
         )
@@ -1599,6 +1607,7 @@ def _resume_scoped_scan(scan_id: str) -> None:
         colmap_fusion_mask_path = (
             scan_root / "dense" / "colmap_masks" if masks_available else None
         )
+        dense_stereo = COLMAP_DENSE_CLOUD == "on"
         mask_conversion = None
 
         def prepare_dense_masks() -> None:
@@ -1618,7 +1627,7 @@ def _resume_scoped_scan(scan_id: str) -> None:
                     "result": mask_conversion.as_dict(),
                 },
             )
-            if profile.colmap_stereo_fusion:
+            if profile.colmap_stereo_fusion and dense_stereo:
                 assert colmap_fusion_mask_path is not None
                 stage_colmap_fusion_masks(
                     dense_mask_path,
@@ -1636,9 +1645,10 @@ def _resume_scoped_scan(scan_id: str) -> None:
 
         colmap_config = ColmapConfig(
             use_gpu=True,
+            dense_stereo=dense_stereo,
             stereo_fusion_mask_path=(
                 colmap_fusion_mask_path
-                if masks_available and profile.colmap_stereo_fusion
+                if masks_available and profile.colmap_stereo_fusion and dense_stereo
                 else None
             ),
         )
@@ -1655,6 +1665,7 @@ def _resume_scoped_scan(scan_id: str) -> None:
                 "elapsed_seconds": perf_counter() - started_at,
                 "output": str(colmap_output),
                 "mask_profile": profile.name,
+                "dense_stereo": colmap_config.dense_stereo,
                 "stereo_fusion_masks": colmap_config.stereo_fusion_mask_path is not None,
             },
         )
