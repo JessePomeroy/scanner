@@ -482,9 +482,8 @@ scan package. Neither mode modifies the original ZIP.
 
 `InterfaceCOLMAP` imports COLMAP's `dense/fused.ply` as the view-aware
 `dense/scene.ply`; this option skips `DensifyPointCloud` and passes `scene.ply`
-to `ReconstructMesh`. It intentionally fails closed if automatic ROI, masks, or
-a reviewed reconstruction region would be required, because those paths are
-not yet supported with this source.
+to `ReconstructMesh`. It intentionally fails closed if automatic ROI or masks
+would be required.
 
 The helper directory retains its historical `scripts/wsl/` name for
 compatibility, but native CachyOS is now the primary target. The setup script
@@ -548,6 +547,10 @@ rejects traversal, symlinks, and multi-link files, serves only
 manifest-published outputs, and never exposes raw server paths as download
 instructions. File responses stream from the already-authorized no-follow file
 descriptor rather than reopening a validated pathname.
+
+`colmap_output` in a Scene scan's outputs is COLMAP's `fused.ply` when that was
+made and otherwise OpenMVS's `scene_dense.ply`. The list shows a shared cloud
+once, as `openmvs_dense_point_cloud`.
 
 `openmvs_dense_point_cloud` lists `scene_dense_preview.ply`, a sample of at most
 120,000 points that the iPhone app can open. For the full cloud, request

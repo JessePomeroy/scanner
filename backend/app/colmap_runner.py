@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import sqlite3
@@ -525,6 +525,15 @@ def run_colmap_dense_pipeline(
 
     if not config.dense_stereo:
         return export_sparse_point_cloud(scan_dir, config)
+    return scan_dir / "dense" / "fused.ply"
+
+
+@guarded('COLMAP depth and fusion')
+def run_colmap_stereo_fusion(scan_dir: Path, config: ColmapConfig) -> Path:
+    """Compute and fuse COLMAP's depth for photos that are already straightened."""
+    scan_dir = scan_dir.resolve()
+    for command in build_colmap_dense_commands(scan_dir, replace(config, dense_stereo=True))[1:]:
+        run_command(command)
     return scan_dir / "dense" / "fused.ply"
 
 

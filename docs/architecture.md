@@ -76,6 +76,7 @@ The first end-to-end target is:
 
 1. iPhone creates `scan_id.zip`.
 2. Backend receives and validates the package.
-3. COLMAP produces `dense/fused.ply`.
-4. OpenMVS optionally produces a textured mesh.
+3. COLMAP finds the camera positions and straightens the photos.
+4. OpenMVS computes depth and produces a textured mesh. Without OpenMVS, COLMAP
+   produces `dense/fused.ply` instead.
 5. Blender automation can convert or simplify final assets.

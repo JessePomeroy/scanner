@@ -153,6 +153,8 @@ def execute(args: argparse.Namespace) -> None:
         single_camera_per_folder=args.camera_sharing == "per-folder",
         use_gpu=True,
         geometric_consistency=True,
+        # OpenMVS computes its own depth unless it is given COLMAP's fused cloud.
+        dense_stereo=args.skip_openmvs or args.openmvs_point_cloud_source == "colmap_fused",
     )
     sparse_commands, image_groups = prepare_colmap_sparse_execution(scan_root, colmap_config)
     camera_groups = {resolution: len(names) for resolution, names in image_groups.items()}
@@ -461,7 +463,14 @@ def expected_outputs(
     }
 
     if include_dense:
-        outputs["dense_point_cloud"] = scan_root / "dense" / "fused.ply"
+        openmvs_depth = (
+            include_openmvs
+            and (openmvs_config or OpenMVSConfig()).point_cloud_source == "openmvs_densify"
+        )
+        outputs["dense_point_cloud"] = (
+            openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
+            if openmvs_depth else scan_root / "dense" / "fused.ply"
+        )
 
     if include_openmvs:
         outputs["openmvs_dense_point_cloud"] = openmvs_mesh_input_cloud_path(

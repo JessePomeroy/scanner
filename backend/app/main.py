@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -30,7 +30,12 @@ from app.artifacts import (
     rebase_output_paths,
     select_byte_range,
 )
-from app.colmap_runner import ColmapConfig, run_colmap_dense_pipeline, run_colmap_pipeline
+from app.colmap_runner import (
+    ColmapConfig,
+    run_colmap_dense_pipeline,
+    run_colmap_pipeline,
+    run_colmap_stereo_fusion,
+)
 from app.density_budget import inspect_ply_point_budget
 from app.job_recovery import reconcile_interrupted_jobs
 from app.heavy_work import (
@@ -62,9 +67,11 @@ from app.mask_review import (
 )
 from app.openmvs_runner import (
     OpenMVSConfig,
+    OpenMVSDepthError,
     OpenMVSScopeMode,
     inspect_openmvs_dense_cloud,
     openmvs_mesh_input_cloud_path,
+    openmvs_unscoped_cloud_path,
     run_openmvs_pipeline,
     validate_openmvs_config_masks,
 )
@@ -1432,7 +1439,9 @@ def _process_scan(
                     masks_available and profile.openmvs_texturing
                 ),
             )
-            textured_mesh = run_openmvs_pipeline(scan_root, openmvs_config)
+            textured_mesh, openmvs_config = _build_textured_mesh(
+                scan_id, scan_root, package, colmap_config, openmvs_config
+            )
             density_budget = inspect_openmvs_dense_cloud(scan_root, openmvs_config)
             mask_validation = validate_openmvs_config_masks(scan_root, openmvs_config)
             package.record_processing_step(
@@ -1448,6 +1457,7 @@ def _process_scan(
                     "automatic_mask_conversion": auto_masks,
                 },
             )
+            outputs["colmap_output"] = str(_scene_point_cloud(scan_root, openmvs_config))
             outputs["openmvs_dense_point_cloud"] = str(
                 openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
             )
@@ -1457,6 +1467,49 @@ def _process_scan(
                                  report.image_count, report.frame_count)
     except Exception as error:
         record_processing_failure(scan_id, processing_dir, error)
+
+
+def _build_textured_mesh(
+    scan_id: str, scan_root: Path, package: PreparedScanPackage,
+    colmap_config: ColmapConfig, openmvs_config: OpenMVSConfig,
+) -> tuple[Path, OpenMVSConfig]:
+    """Run OpenMVS, falling back to COLMAP's much slower depth if its own fails."""
+    try:
+        return run_openmvs_pipeline(scan_root, openmvs_config), openmvs_config
+    except OpenMVSDepthError as error:
+        fallback = {"reason": str(error), "point_cloud_source": "colmap_fused"}
+    package.record_processing_step("depth_fallback", {**fallback, "state": "running"})
+    started_at = perf_counter()
+    if not colmap_config.dense_stereo:
+        jobs.update(
+            scan_id,
+            status="processing",
+            stage="meshing",
+            message="The fast depth step failed. Using the slow one instead, which can take hours.",
+        )
+        if openmvs_config.mask_path is not None:
+            masks = scan_root / "dense" / "colmap_masks"
+            stage_colmap_fusion_masks(
+                openmvs_config.mask_path, scan_root / "dense" / "images", masks
+            )
+            colmap_config = replace(colmap_config, stereo_fusion_mask_path=masks)
+        run_colmap_stereo_fusion(scan_root, colmap_config)
+    # Finding the region automatically belongs to the step that failed.
+    config = replace(
+        openmvs_config, point_cloud_source="colmap_fused", scope_mode="unbounded",
+        fused_with_masks=colmap_config.stereo_fusion_mask_path is not None,
+    )
+    textured_mesh = run_openmvs_pipeline(scan_root, config)
+    package.record_processing_step("depth_fallback", {
+        **fallback, "state": "complete", "elapsed_seconds": perf_counter() - started_at,
+    })
+    return textured_mesh, config
+
+
+def _scene_point_cloud(scan_root: Path, openmvs_config: OpenMVSConfig) -> Path:
+    """Return COLMAP's dense cloud, or OpenMVS's when COLMAP's was not made."""
+    fused = scan_root / "dense" / "fused.ply"
+    return fused if fused.is_file() else openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
 
 
 def _complete_reconstruction(
@@ -1691,10 +1744,13 @@ def _resume_scoped_scan(scan_id: str) -> None:
             region_path=roi_path,
         )
         started_at = perf_counter()
-        textured_mesh = run_openmvs_pipeline(scan_root, openmvs_config)
+        textured_mesh, openmvs_config = _build_textured_mesh(
+            scan_id, scan_root, package, colmap_config, openmvs_config
+        )
         dense_dir = scan_root / "dense"
+        unscoped_cloud = openmvs_unscoped_cloud_path(scan_root, openmvs_config)
         unscoped_budget = inspect_ply_point_budget(
-            dense_dir / "scene_dense_unscoped.ply",
+            unscoped_cloud,
             warning_limit=openmvs_config.point_warning_limit,
             hard_limit=openmvs_config.point_hard_limit,
         )
@@ -1729,8 +1785,8 @@ def _resume_scoped_scan(scan_id: str) -> None:
             },
         )
         outputs = {
-            "colmap_output": str(colmap_output),
-            "openmvs_unscoped_dense_point_cloud": str(dense_dir / "scene_dense_unscoped.ply"),
+            "colmap_output": str(_scene_point_cloud(scan_root, openmvs_config)),
+            "openmvs_unscoped_dense_point_cloud": str(unscoped_cloud),
             "openmvs_dense_point_cloud": str(
                 openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
             ),

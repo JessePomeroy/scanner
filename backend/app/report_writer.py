@@ -142,6 +142,8 @@ def processing_summary(processing: dict[str, Any]) -> dict[str, Any]:
 def reconstruction_summary(scan_dir: Path) -> dict[str, Any]:
     sparse_model = scan_dir / "sparse" / "0"
     dense_point_cloud = scan_dir / "dense" / "fused.ply"
+    if not dense_point_cloud.is_file():
+        dense_point_cloud = scan_dir / "dense" / "scene_dense.ply"
     textured_obj = scan_dir / "dense" / "scene_textured.obj"
 
     return {
