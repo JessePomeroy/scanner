@@ -105,6 +105,10 @@ class PhotoPairTests(unittest.TestCase):
                 transform = np.array(frame["camera_transform"])
                 frame["camera_transform"] = (np.diag([-1.0, 1, -1, 1]) @ transform).tolist()
 
+        def lost_track(frames):
+            for frame in frames[40:]:
+                frame["tracking_state"] = "limited"
+
         def one_spot(frames):
             for frame in frames:
                 for row in frame["camera_transform"][:3]:
@@ -124,7 +128,8 @@ class PhotoPairTests(unittest.TestCase):
         def spaces(frames):
             frames[3]["image"] = "images/frame 3.jpg"
 
-        for damage, count, reason in ((restart, 80, "turned 1[0-9]+ degrees"), (one_spot, 80, "0.000 m apart"),
+        for damage, count, reason in ((restart, 80, "turned 1[0-9]+ degrees"),
+                                      (lost_track, 80, "only 40 of 80"), (one_spot, 80, "0.000 m apart"),
                                       (turning_object, 80, "moved only"), (missing, 80, "0 of 80"), (spaces, 80, "photo name"),
                                       (lambda frames: None, 40, "few enough")):
             with self.subTest(reason=reason):

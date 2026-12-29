@@ -98,6 +98,54 @@ class ObjectPipelineInputTests(unittest.TestCase):
         self.fail_during_features((TimeoutError, "exceeded the reconstruction time limit"),
                                   patch("app.object_pipeline.prepare_colmap_sparse_execution", side_effect=TimeoutError))
 
+    def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
+        frames = load_scan_metadata(self.root/"metadata").frames
+        with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
+            generation = generate_mask_proposals(self.root, frames)
+
+        environments = {}
+
+        def native_command(command, **kwargs):
+            environments[command[1] if command[0] == "colmap" else command[0]] = kwargs["env"]
+            if command[0] == "DensifyPointCloud":
+                (self.root/"dense/scene_dense.ply").write_text(
+                    "ply\nformat ascii 1.0\nelement vertex 300000\nend_header\n"
+                )
+            return SimpleNamespace(returncode=0)
+
+        patches = {
+            "generate_mask_proposals": {"return_value":generation},
+            "prepare_colmap_sparse_execution": {"return_value":([["colmap","matching"],["colmap","mapping"]],[])},
+            "restore_colmap_photo_pixels": {},
+            "record_colmap_intake": {"return_value":{"registered_image_count":len(frames)}},
+            "convert_capture_mask_set": {"return_value":SimpleNamespace(as_dict=lambda: {"mask_count":len(frames)})},
+            "validate_openmvs_config_masks": {},
+            "stage_openmvs_texture_masks": {},
+            "write_texture_report": {"return_value":{"warnings":[]}},
+        }
+        for name, options in patches.items():
+            self.enterContext(patch(f"app.object_pipeline.{name}", **options))
+        with patch("app.object_pipeline.subprocess.run", side_effect=native_command):
+            outputs = reconstruct_object(validate_and_report_scan(self.root), "preview")
+
+        steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
+        self.assertEqual(steps["density_budget"]["path"],str(self.root/"dense/scene_dense.ply"))
+        self.assertEqual(steps["density_budget"]["point_count"],300000)
+        self.assertTrue(steps["density_budget"]["warning"])
+        self.assertEqual(steps["automatic_object"]["state"],"succeeded")
+        self.assertEqual(steps["automatic_object"]["commands"][-1]["phase"],"TextureMesh")
+        # Only the mapper is told to keep its math libraries to one thread, and the report says so.
+        mapping = environments.pop("mapping")
+        self.assertEqual({**os.environ, **MAPPING_ENVIRONMENT}, mapping)
+        self.assertTrue(all(environment is None for environment in environments.values()), environments.keys())
+        recorded = {command["phase"]: command.get("environment") for command in steps["automatic_object"]["commands"]}
+        self.assertEqual(recorded.pop("mapping"), MAPPING_ENVIRONMENT)
+        mapper, = (command["argv"] for command in steps["automatic_object"]["commands"] if command["phase"] == "mapping")
+        for option in ("frames", "points"):
+            self.assertEqual(mapper[mapper.index(f"--Mapper.ba_global_{option}_ratio")+1], "2.0")
+        self.assertFalse(any(recorded.values()), recorded)
+        self.assertIn("textured_mesh",outputs)
+
     def align(self, matched, *mappings):
         """Run up to the camera positions; ``mappings`` holds the photos each attempt aligns, or its error."""
         frames = load_scan_metadata(self.root/"metadata").frames
@@ -157,54 +205,6 @@ class ObjectPipelineInputTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Too few photos aligned"):
             self.align("every_pair", 3)
         self.assertEqual(self.phases, ["mapping"])
-
-    def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
-        frames = load_scan_metadata(self.root/"metadata").frames
-        with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
-            generation = generate_mask_proposals(self.root, frames)
-
-        environments = {}
-
-        def native_command(command, **kwargs):
-            environments[command[1] if command[0] == "colmap" else command[0]] = kwargs["env"]
-            if command[0] == "DensifyPointCloud":
-                (self.root/"dense/scene_dense.ply").write_text(
-                    "ply\nformat ascii 1.0\nelement vertex 300000\nend_header\n"
-                )
-            return SimpleNamespace(returncode=0)
-
-        patches = {
-            "generate_mask_proposals": {"return_value":generation},
-            "prepare_colmap_sparse_execution": {"return_value":([["colmap","matching"],["colmap","mapping"]],[])},
-            "restore_colmap_photo_pixels": {},
-            "record_colmap_intake": {"return_value":{"registered_image_count":len(frames)}},
-            "convert_capture_mask_set": {"return_value":SimpleNamespace(as_dict=lambda: {"mask_count":len(frames)})},
-            "validate_openmvs_config_masks": {},
-            "stage_openmvs_texture_masks": {},
-            "write_texture_report": {"return_value":{"warnings":[]}},
-        }
-        for name, options in patches.items():
-            self.enterContext(patch(f"app.object_pipeline.{name}", **options))
-        with patch("app.object_pipeline.subprocess.run", side_effect=native_command):
-            outputs = reconstruct_object(validate_and_report_scan(self.root), "preview")
-
-        steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
-        self.assertEqual(steps["density_budget"]["path"],str(self.root/"dense/scene_dense.ply"))
-        self.assertEqual(steps["density_budget"]["point_count"],300000)
-        self.assertTrue(steps["density_budget"]["warning"])
-        self.assertEqual(steps["automatic_object"]["state"],"succeeded")
-        self.assertEqual(steps["automatic_object"]["commands"][-1]["phase"],"TextureMesh")
-        # Only the mapper is told to keep its math libraries to one thread, and the report says so.
-        mapping = environments.pop("mapping")
-        self.assertEqual({**os.environ, **MAPPING_ENVIRONMENT}, mapping)
-        self.assertTrue(all(environment is None for environment in environments.values()), environments.keys())
-        recorded = {command["phase"]: command.get("environment") for command in steps["automatic_object"]["commands"]}
-        self.assertEqual(recorded.pop("mapping"), MAPPING_ENVIRONMENT)
-        mapper, = (command["argv"] for command in steps["automatic_object"]["commands"] if command["phase"] == "mapping")
-        for option in ("frames", "points"):
-            self.assertEqual(mapper[mapper.index(f"--Mapper.ba_global_{option}_ratio")+1], "2.0")
-        self.assertFalse(any(recorded.values()), recorded)
-        self.assertIn("textured_mesh",outputs)
 
 
 @unittest.skipUnless(importlib.util.find_spec("fastapi"),"FastAPI runtime not installed")
