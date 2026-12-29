@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 import importlib.util
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -146,29 +147,31 @@ class ObjectPipelineInputTests(unittest.TestCase):
         self.assertFalse(any(recorded.values()), recorded)
         self.assertIn("textured_mesh",outputs)
 
-    def align(self, matched, *mappings):
-        """Run up to the camera positions; ``mappings`` holds the photos each attempt aligns, or its error."""
+    def align(self, matched, *results):
+        """Run up to the camera positions; ``results`` holds the photos that align, or the error, per set of matches."""
         frames = load_scan_metadata(self.root/"metadata").frames
         with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
             generation = generate_mask_proposals(self.root, frames)
-        phases, attempts = [], iter(mappings)
+        phases = []
 
         def native_command(command, **kwargs):
             phases.append(command[1])
             if command[1] == "mapping":
-                self.assertEqual(list((self.root/"sparse").iterdir()), [])
-                (self.root/"sparse/0").mkdir()
+                output = Path(command[command.index("--output_path")+1])
+                self.assertEqual(list(output.iterdir()), [])
+                (output/"0").mkdir()
             return SimpleNamespace(returncode=0)
 
         def intake(*args, include_registration=False):
-            aligned = next(attempts) if include_registration else 0
+            aligned = results[phases.count("matching")] if include_registration else 0
             if isinstance(aligned, Exception):
                 raise aligned
             return {"registered_image_count":aligned}
 
         patches = {
             "generate_mask_proposals": {"return_value":generation},
-            "prepare_colmap_sparse_execution": {"return_value":([["colmap","matching"],["colmap","mapping"]],{})},
+            "prepare_colmap_sparse_execution": {"return_value":(
+                [["colmap","matching"],["colmap","mapping","--output_path",str(self.root/"sparse")]],{})},
             "restore_colmap_photo_pixels": {},
             "match_photos": {"return_value":{"matched":matched}},
             "record_colmap_intake": {"side_effect":intake},
@@ -182,7 +185,7 @@ class ObjectPipelineInputTests(unittest.TestCase):
             except InterruptedError:
                 phases.append("next step")
             finally:
-                self.phases = phases
+                self.phases = [phase for phase, _ in groupby(phases)]
                 steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
                 self.matching = steps["photo_matching"]
 
