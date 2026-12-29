@@ -54,9 +54,6 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
 }
 
 
-# Finding features in small photo copies takes seconds. If it stalls, stop it while
-# there is still time to start over with the full-size photos.
-SMALL_COPIES_TIME_LIMIT = 300
 # The most a photo's features can take up in COLMAP's database, with a little to spare.
 FEATURE_BYTES_PER_PHOTO = 1_500_000
 
@@ -153,8 +150,8 @@ def reconstruct_object(
     }
 
     def execute(phase: str, command: list[str], cwd: Path = root,
-                environment: dict[str, str] | None = None, until: float = deadline) -> None:
-        remaining = until-perf_counter()
+                environment: dict[str, str] | None = None) -> None:
+        remaining = deadline-perf_counter()
         if remaining <= 0:
             raise TimeoutError("Object reconstruction exceeded its time limit")
         step = _PHASE_STEPS.get("features" if phase.startswith("features-") else Path(phase).name)
@@ -186,10 +183,10 @@ def reconstruct_object(
     def find_features(small_copies: Path | None = None) -> tuple[list[list[str]], dict[str, list[str]]]:
         """Check the photos and store their features and cameras in original pixels."""
         notify(step_message(2))
-        phase, options, until = "features-full-size", {}, deadline
+        phase, options = "features-full-size", {}
         if small_copies is not None:
-            phase, until = "features", min(deadline, perf_counter()+SMALL_COPIES_TIME_LIMIT)
-            options = {"reduced_photos":small_copies, "threads":4, "timeout_seconds":until-perf_counter()}
+            phase = "features"
+            options = {"reduced_photos":small_copies, "threads":4, "timeout_seconds":deadline-perf_counter()}
         photos_started = perf_counter()
         sparse, groups = prepare_colmap_sparse_execution(root, colmap, **options)
         photo_preparation["elapsed_seconds"] = perf_counter()-photos_started
@@ -197,7 +194,7 @@ def reconstruct_object(
         for index, command in enumerate(sparse[:-2]):
             execute(f"{phase}-{index+1}", command + ["--FeatureExtraction.num_threads","4",
                     "--FeatureExtraction.max_image_size",str(FEATURE_IMAGE_MAX_SIZE),
-                    "--SiftExtraction.max_num_features","4096"], until=until)
+                    "--SiftExtraction.max_num_features","4096"])
         if small_copies is not None:
             restore_colmap_photo_pixels(root, groups)
         record_colmap_intake(root, groups, colmap)

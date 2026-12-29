@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -87,14 +86,13 @@ class FeatureFallbackTests(unittest.TestCase):
         self.assertEqual(self.small_copies(), [])
         self.assertEqual(self.recorded()["features_from"], "small_copies")
 
-    def test_failed_or_stalled_extraction_starts_over_with_the_photos(self):
-        stalled = subprocess.TimeoutExpired("colmap", object_pipeline.SMALL_COPIES_TIME_LIMIT)
-        for result, reason in ((1, "features-1 failed"), (-signal.SIGKILL, "features-1 failed"), (stalled, "time limit")):
+    def test_failed_extraction_starts_over_with_the_photos(self):
+        for result in (1, -signal.SIGKILL):
             with self.subTest(result=result):
                 with self.assertRaises(CamerasFound):
                     self.find_cameras(small_result=result)
                 self.assertEqual(self.extractions, [("small", False), ("full", False)])
-                self.assert_started_over(reason)
+                self.assert_started_over("features-1 failed")
             self.reset()
 
     def test_failure_around_extraction_starts_over_with_the_photos(self):
