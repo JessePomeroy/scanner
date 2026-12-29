@@ -38,12 +38,14 @@ _SIMPLE_RADIAL = 2  # COLMAP's default camera model: focal, center x, center y, 
 # after a simulated tracking restart.
 _START_TOLERANCE_DEGREES = 3.0
 _START_PAIRS = 0.95
-# Finished models, COLMAP's own included, fit 99.9% of pairs and 91% of the matches of
-# their worst photo. A model with half of its photos out of place fit 54% of pairs with
-# every photo aligned and a lower reprojection error, so those two alone prove nothing.
-_RESULT_TOLERANCE_DEGREES = 0.5
+# Good models fit 99% of pairs and at least 84% of the matches of their worst photo,
+# across three real captures and thinned-out versions of them. Two kinds of bad model
+# align every photo with a normal reprojection error, so those numbers prove nothing:
+# half of the photos out of place, which fits 54% of pairs, and a few photos hanging on
+# by weak matches, where the worst photo fits at most 64%.
+_RESULT_TOLERANCE_DEGREES = 0.15
 _RESULT_PAIRS = 0.98
-_RESULT_WORST_PHOTO = 0.85
+_RESULT_WORST_PHOTO = 0.75
 _RESULT_PHOTOS = 0.95  # Of those with matches.
 _RESULT_ERROR_PIXELS = 1.6  # Real captures: 0.8 to 1.3.
 
