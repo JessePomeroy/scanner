@@ -427,7 +427,10 @@ OpenMVS densification uses its estimated region of interest by default. Use
 `--scope-mode unbounded` only for diagnostics when the automatic ROI removes
 required geometry. The runner warns above 2 million dense points and stops
 before meshing above 10 million points; both thresholds are recorded in the
-reconstruction report.
+reconstruction report. The backend first tries such a Scene scan
+once more with photos at half the working size, which leaves about half of
+the points. Photos under 2560 pixels are already at the smallest working size,
+so the second try does not help them.
 
 The default remains `--openmvs-point-cloud-source openmvs_densify` with
 `--scope-mode auto_roi`. To explicitly reuse the COLMAP fused cloud instead:
