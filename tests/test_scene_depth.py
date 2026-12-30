@@ -98,6 +98,48 @@ class FakeTools:
         return Path(command[command.index("-o") + 1]).with_suffix(".ply")
 
 
+class SparseModelTests(unittest.TestCase):
+    def test_later_steps_get_the_model_with_the_most_photos(self):
+        for photos in ([4, 254, 12], [254, 4], [7, 7], [9]):
+            with self.subTest(photos=photos), tempfile.TemporaryDirectory() as folder:
+                sparse = Path(folder) / "sparse"
+                for index, count in enumerate(photos):
+                    (sparse / str(index)).mkdir(parents=True)
+                    (sparse / str(index) / "images.bin").write_bytes(struct.pack("<Q", count))
+                    (sparse / str(index) / "was").write_text(str(index))
+                colmap_runner.promote_largest_sparse_model(Path(folder))
+                best = photos.index(max(photos))
+                self.assertEqual((sparse / "0/was").read_text(), str(best))
+                self.assertEqual((sparse / str(best) / "was").read_text(), "0")
+                self.assertEqual(len(list(sparse.iterdir())), len(photos))
+
+    def test_scan_with_a_failed_first_start_reports_every_photo(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def tools(command, cwd=None):
+                if command[1] == "mapper":
+                    for name, count in (("0", 2), ("1", 3)):
+                        (root / "sparse" / name).mkdir()
+                        (root / "sparse" / name / "images.bin").write_bytes(struct.pack("<Q", count))
+
+            commands = [["colmap", name] for name in ("feature_extractor", "matcher", "mapper")]
+            with (
+                patch.object(colmap_runner, "run_command", tools),
+                patch.object(
+                    colmap_runner, "prepare_colmap_sparse_execution", return_value=(commands, {})
+                ),
+                patch.object(
+                    colmap_runner, "verify_colmap_image_intake",
+                    side_effect=lambda *_: {"input_image_count": 3},
+                ),
+            ):
+                colmap_runner.run_colmap_sparse_pipeline(root, ColmapConfig())
+            intake = json.loads((root / "metadata/colmap_intake.json").read_text())
+            self.assertEqual(intake["registered_image_count"], 3)
+            self.assertEqual(intake["status"], "checks_passed")
+
+
 class OpenMVSDepthTests(ScanFixtureMixin, unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

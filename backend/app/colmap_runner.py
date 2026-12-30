@@ -197,6 +197,7 @@ def run_colmap_sparse_pipeline(scan_dir: Path, config: ColmapConfig | None = Non
     record_colmap_intake(scan_dir, groups, config)
     for command in commands[-2:]:
         run_command(command)
+    promote_largest_sparse_model(scan_dir)
     record_colmap_intake(scan_dir, groups, config, include_registration=True)
     return scan_dir / "sparse" / "0"
 
@@ -251,6 +252,36 @@ def prepare_colmap_sparse_execution(
     return [*features, matcher, mapper], groups
 
 
+def promote_largest_sparse_model(scan_dir: Path) -> None:
+    """Make the model with the most photos ``sparse/0``, the one every later step reads.
+
+    COLMAP always keeps its first model, even when a poor starting pair ended it after
+    a few photos. It then starts again and writes the real model as ``sparse/1``.
+    """
+    sparse = scan_dir.resolve() / "sparse"
+    first = sparse / "0"
+    models = [
+        path for path in sparse.iterdir()
+        if path.name.isdecimal() and (path / "images.bin").is_file()
+    ]
+    largest = max(
+        models, key=lambda path: (_registered_image_count(path), -int(path.name)), default=first
+    )
+    if largest != first:
+        spare = sparse / "smaller"
+        first.rename(spare)
+        largest.rename(first)
+        spare.rename(largest)
+
+
+def _registered_image_count(model: Path) -> int:
+    try:
+        with (model / "images.bin").open("rb") as file:
+            return struct.unpack("<Q", file.read(8))[0]
+    except (OSError, struct.error) as error:
+        raise ValueError("COLMAP did not produce a readable registered-image model") from error
+
+
 def record_colmap_intake(
     scan_dir: Path, groups: dict[str, list[str]], config: ColmapConfig,
     *, include_registration: bool = False,
@@ -264,12 +295,7 @@ def record_colmap_intake(
         else "native_default"
     )
     if include_registration:
-        model = scan_dir / "sparse" / "0" / "images.bin"
-        try:
-            with model.open("rb") as file:
-                registered = struct.unpack("<Q", file.read(8))[0]
-        except (OSError, struct.error) as error:
-            raise ValueError("COLMAP did not produce a readable registered-image model") from error
+        registered = _registered_image_count(scan_dir / "sparse" / "0")
         if registered < 2 or registered > intake["input_image_count"]:
             raise ValueError(f"Invalid COLMAP registered-image count: {registered}")
         intake["registered_image_count"] = registered
