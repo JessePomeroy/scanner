@@ -34,7 +34,10 @@ _PAIR_ID_BASE = 2147483647  # COLMAP numbers a pair as first image ID * this + s
 Pairs = list[tuple[str, str]]
 
 
-def match_photos(scan_dir: Path, every_pair: list[str], execute: Callable[[str, list[str]], None]) -> dict[str, object]:
+def match_photos(
+    scan_dir: Path, every_pair: list[str], execute: Callable[[str, list[str]], None], *,
+    pair_lists: Path | None = None,
+) -> dict[str, object]:
     """Match the likely pairs, or every pair when the phone's positions cannot be relied on.
 
     COLMAP skips pairs that its database already holds, so running ``every_pair``
@@ -43,7 +46,7 @@ def match_photos(scan_dir: Path, every_pair: list[str], execute: Callable[[str, 
     database = scan_dir / "database.db"
 
     def match(phase: str, pairs: Pairs) -> None:
-        pair_list = scan_dir / "object_logs" / f"{phase}-pairs.txt"
+        pair_list = (pair_lists or scan_dir / "object_logs") / f"{phase}-pairs.txt"
         pair_list.write_text("".join(f"{first} {second}\n" for first, second in pairs), encoding="utf-8")
         execute(phase, [every_pair[0], "matches_importer", *every_pair[2:],
                         "--match_type", "pairs", "--match_list_path", str(pair_list)])

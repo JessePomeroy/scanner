@@ -61,6 +61,7 @@ def execute(args: argparse.Namespace) -> None:
                 scan_root,
                 ColmapConfig(matcher=args.matcher, use_gpu=args.use_gpu),
                 include_dense=args.dense,
+                record=package.record_processing_step,
             )
             elapsed_seconds = perf_counter() - started_at
             package.record_processing_step(

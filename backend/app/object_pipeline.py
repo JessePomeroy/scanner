@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING, Callable, Literal
 
 from app.camera_alignment import align_cameras
 from app.colmap_runner import (
-    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, SMALL_COPIES_PREFIX, build_colmap_dense_commands,
+    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, MAPPING_ENVIRONMENT, MAPPING_REFINE_GROWTH,
+    SMALL_COPIES_PREFIX, build_colmap_dense_commands,
     prepare_colmap_output_directories, prepare_colmap_sparse_execution,
     record_colmap_intake, restore_colmap_photo_pixels,
 )
@@ -65,13 +66,6 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
 # The most a photo's features can take up in COLMAP's database, with a little to spare.
 FEATURE_BYTES_PER_PHOTO = 1_500_000
 
-# The mapper splits its own work over four threads. Left alone, the math libraries
-# under it also start one thread per CPU core for thousands of tiny matrices, which
-# is slower than one thread and gives the same camera positions.
-MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
-# Refine all cameras together each time the model doubles, not after every 10% of
-# growth (COLMAP's default of 1.1). They are always refined once more at the end.
-MAPPING_REFINE_GROWTH = 2.0
 # Building the surface mostly weighs millions of independent sight lines, so more
 # threads finish it sooner. The mesh came out byte-identical with 4, 8 and 12.
 SURFACE_THREADS = 8
