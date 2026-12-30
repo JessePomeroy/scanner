@@ -54,7 +54,6 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
 }
 
 
-PHOTO_THREADS = 8
 # The mapper splits its own work over four threads. Left alone, the math libraries
 # under it also start one thread per CPU core for thousands of tiny matrices, which
 # is slower than one thread and gives the same camera positions.
@@ -212,7 +211,7 @@ def reconstruct_object(
             execute("undistortion-cameras", cameras)
         try:
             execute("undistortion", [sys.executable,"-m","app.photo_undistorter",str(root/"images"),
-                    str(root/"sparse/0"),str(dense),str(PHOTO_THREADS)], cwd=Path(__file__).resolve().parents[1])
+                    str(root/"sparse/0"),str(dense),"4"], cwd=Path(__file__).resolve().parents[1])
         except RuntimeError:
             if commands[-1].get("returncode") == CANNOT_SAVE:
                 raise OSError("Prepared photos could not be saved; check the free disk space") from None
