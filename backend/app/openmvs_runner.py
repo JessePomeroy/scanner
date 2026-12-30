@@ -326,13 +326,21 @@ def run_openmvs_pipeline(scan_dir: Path, config: OpenMVSConfig | None = None) ->
 
 
 def _compute_openmvs_depth(command: list[str], dense_dir: Path) -> None:
-    # InterfaceCOLMAP also converts depth maps COLMAP may have left. Those are as large
-    # as the photos; OpenMVS works at a smaller size and crashes when it loads them.
-    for depth_map in dense_dir.glob("depth*.dmap"):
-        depth_map.unlink()
+    def compute() -> None:
+        # InterfaceCOLMAP also converts depth maps COLMAP may have left. Those are as large
+        # as the photos; OpenMVS works at a smaller size and crashes when it loads them.
+        for depth_map in dense_dir.glob("depth*.dmap"):
+            depth_map.unlink()
+        run_command(command, cwd=dense_dir)
+
     cloud = Path(command[command.index("-o") + 1]).with_suffix(".ply")
     try:
-        run_command(command, cwd=dense_dir)
+        try:
+            compute()
+        except subprocess.CalledProcessError:
+            # Memory that is short for a moment can stop this step. Trying again takes
+            # minutes; COLMAP's depth takes hours.
+            compute()
         points = inspect_ply_point_budget(cloud, hard_limit=sys.maxsize).point_count
         if points < MINIMUM_DENSE_POINTS:
             raise PointCloudBudgetError(f"DensifyPointCloud found only {points} points")

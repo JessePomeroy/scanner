@@ -48,7 +48,8 @@ class FakeTools:
         self.dense = dense
         self.ran: list[str] = []
         self.commands: list[list[str]] = []
-        self.openmvs_points: int | None = 20_000  # None: the depth step crashes.
+        self.openmvs_points: int | None = 20_000  # None: the depth step always crashes.
+        self.passing_crashes = 0
         self.failing: str | None = None
 
     def __call__(self, command, cwd=None):
@@ -79,6 +80,10 @@ class FakeTools:
             # The real tool crashes on COLMAP's depth maps.
             if self.openmvs_points is None or list(self.dense.glob("depth*.dmap")):
                 raise subprocess.CalledProcessError(1, command)
+            if self.passing_crashes:
+                self.passing_crashes -= 1
+                (self.dense / "depth0000.dmap").write_bytes(b"half written")
+                raise subprocess.CalledProcessError(-11, command)
             write_cloud(self.output(command), self.openmvs_points)
             self.output(command).with_suffix(".mvs").touch()
         elif name == "DensifyPointCloud":  # Cropping writes the cloud but no scene.
@@ -147,6 +152,16 @@ class OpenMVSDepthTests(ScanFixtureMixin, unittest.TestCase):
             run_openmvs_pipeline(self.root)
         self.assertFalse((self.dense / "scene_dense.ply").exists())
         self.assertNotIn("ReconstructMesh", self.tools.ran)
+
+    def test_depth_that_crashes_once_is_tried_again_from_the_start(self):
+        self.tools.passing_crashes = 1
+        run_openmvs_pipeline(self.root)
+        self.assertEqual(
+            self.tools.ran, ["InterfaceCOLMAP", "depth", "depth", "ReconstructMesh", "TextureMesh"]
+        )
+        self.tools.passing_crashes = 2
+        with self.assertRaisesRegex(OpenMVSDepthError, "code -11"):
+            run_openmvs_pipeline(self.root)
 
     def test_a_later_failure_is_not_a_depth_failure(self):
         self.tools.failing = "ReconstructMesh"
@@ -293,11 +308,13 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
         self.tools.openmvs_points = points
         record = self.resume(masks=masks)
         self.assertEqual(record.status, "complete", record.message)
+        depth = ["depth"] * (2 if points is None else 1)
         self.assertEqual(self.tools.ran[3:], [
-            "depth", "patch_match_stereo", "stereo_fusion", "InterfaceCOLMAP",
+            *depth, "patch_match_stereo", "stereo_fusion", "InterfaceCOLMAP",
             "DensifyPointCloud", "ReconstructMesh", "TextureMesh",
         ])
-        self.assertEqual("--StereoFusion.mask_path" in self.tools.commands[5], masks)
+        fusion = self.tools.commands[self.tools.ran.index("stereo_fusion")]
+        self.assertEqual("--StereoFusion.mask_path" in fusion, masks)
         self.assertEqual("--ignore-mask-label" in self.tools.commands[-1], masks)
         self.assertEqual(self.steps["depth_fallback"]["state"], "complete")
         self.assertIn(reason, self.steps["depth_fallback"]["reason"])
@@ -347,7 +364,8 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
         self.tools.openmvs_points = None
         record = self.process(run_openmvs=True, masks=True)
         self.assertEqual(record.status, "complete", record.message)
-        self.assertIn("--StereoFusion.mask_path", self.tools.commands[5])
+        fusion = self.tools.commands[self.tools.ran.index("stereo_fusion")]
+        self.assertIn("--StereoFusion.mask_path", fusion)
         self.assertEqual(self.cloud(record, "colmap_output"), "fused.ply")
         self.assertEqual(self.cloud(record, "openmvs_dense_point_cloud"), "scene.ply")
 
