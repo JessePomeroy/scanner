@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ from app.openmvs_runner import (
     OpenMVSConfig, build_openmvs_commands, inspect_openmvs_dense_cloud, validate_openmvs_config_masks,
 )
 from app.photo_pairs import match_photos
+from app.photo_undistorter import CANNOT_SAVE, missing_photos, write_photo_lists
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import PreparedScanPackage, validate_and_report_scan
 from app.texture_quality import write_texture_report
@@ -217,7 +219,8 @@ def reconstruct_object(
         record_colmap_intake(root, groups, colmap)
         return sparse, groups
 
-    def find_cameras(use_small_copies: bool) -> None:
+    def find_cameras(use_small_copies: bool) -> int:
+        """Align the photos and return how many have a camera."""
         if use_small_copies:
             with tempfile.TemporaryDirectory(dir=root, prefix=SMALL_COPIES_PREFIX) as small_copies:
                 sparse, groups = find_features(Path(small_copies))
@@ -257,10 +260,11 @@ def reconstruct_object(
             aligned = align()
         if aligned < minimum_photos:
             raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
+        return aligned
 
     photo_preparation: dict[str, object] = {"features_from":"small_copies"}
     try:
-        find_cameras(use_small_copies=True)
+        aligned_count = find_cameras(use_small_copies=True)
     except Exception as error:
         if perf_counter() >= deadline:
             raise TimeoutError("Object alignment exceeded the reconstruction time limit") from error
@@ -276,9 +280,10 @@ def reconstruct_object(
         photo_preparation.update(features_from="full_size_photos", small_copies_error=str(error) or repr(error))
         package.record_processing_step("photo_preparation", photo_preparation)
         prepare_colmap_output_directories(root)
-        find_cameras(use_small_copies=False)
+        aligned_count = find_cameras(use_small_copies=False)
     undistort = build_colmap_dense_commands(root,colmap)[0] + [
         "--max_image_size",str(preset.prepared_image_max_size), "--num_threads","4"]
+    dense = root/"dense"
     try:
         # Given an empty photo folder, COLMAP logs every photo as unreadable but still
         # writes the same cameras; the much faster photo step then fills in the images.
@@ -286,13 +291,28 @@ def reconstruct_object(
             cameras = list(undistort)
             cameras[cameras.index("--image_path")+1] = no_photos
             execute("undistortion-cameras", cameras)
-        execute("undistortion", [sys.executable,"-m","app.photo_undistorter",str(root/"images"),
-                str(root/"sparse/0"),str(root/"dense"),"4"], cwd=Path(__file__).resolve().parents[1])
-    except RuntimeError:
-        # Start over with COLMAP alone, which handles more cameras and damaged photos.
-        shutil.rmtree(root/"dense")
+        try:
+            execute("undistortion", [sys.executable,"-m","app.photo_undistorter",str(root/"images"),
+                    str(root/"sparse/0"),str(dense),"4"], cwd=Path(__file__).resolve().parents[1])
+        except RuntimeError:
+            if commands[-1].get("returncode") == CANNOT_SAVE:
+                raise OSError("Prepared photos could not be saved; check the free disk space") from None
+            # Photos it did finish are complete, so only the others are redone below.
+        remaining = missing_photos(dense)
+        if remaining:
+            photo_list = logs/"undistortion-colmap-photos.txt"
+            photo_list.write_text("".join(f"{name}\n" for name in remaining))
+            execute("undistortion-colmap", undistort + ["--image_list_path",str(photo_list)])
+        write_photo_lists(dense)
+        package.record_processing_step("photo_straightening", {
+            "photo_count":aligned_count, "colmap_photo_count":len(remaining)})
+    except (RuntimeError, ValueError, FileNotFoundError, struct.error) as error:
+        # The cameras or their format are not what the photo step expects: use COLMAP alone.
+        shutil.rmtree(dense)
         prepare_colmap_output_directories(root)
         execute("undistortion-colmap", undistort)
+        package.record_processing_step("photo_straightening", {
+            "photo_count":aligned_count, "colmap_photo_count":aligned_count, "reason":str(error)})
 
     def export_cameras(source: Path, destination: Path) -> None:
         execute("mask-camera-export", [colmap.executable,"model_converter","--input_path",str(source),
