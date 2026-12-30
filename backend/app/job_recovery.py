@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 
 from app.artifacts import discover_standard_output_paths
+from app.colmap_runner import SMALL_COPIES_PREFIX
 from app.jobs import JobStore
 from app.scan_validator import find_scan_root, validate_scan_package
 from app.schemas import JobRecord, JobStatus
@@ -167,6 +168,9 @@ def _preserve_processing_workspace(
         outputs=outputs,
     )
     shutil.move(str(processing_path), str(destination))
+    # A forced stop leaves the small photo copies behind; the photos themselves are kept.
+    for copies in destination.glob(f"*/{SMALL_COPIES_PREFIX}*"):
+        shutil.rmtree(copies, ignore_errors=True)
     return record, destination
 
 
