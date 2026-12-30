@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 from time import perf_counter
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 from app.camera_alignment import align_cameras
 from app.colmap_runner import (
@@ -35,10 +35,13 @@ from app.openmvs_runner import (
 from app.photo_pairs import match_photos
 from app.photo_undistorter import CANNOT_SAVE, missing_photos, write_photo_lists
 from app.scan_metadata import load_scan_metadata
-from app.scan_package import PreparedScanPackage, validate_and_report_scan
+from app.scan_package import PreparedScanPackage, ScanWorkspace, validate_and_report_scan
 from app.texture_quality import write_texture_report
 from app.retro_export import export_retro_asset
 from app.retro_style import RetroStyle
+
+if TYPE_CHECKING:
+    from app.early_start import EarlyWork
 
 
 ObjectPresetName = Literal["preview", "detail"]
@@ -101,57 +104,33 @@ def step_message(number: int) -> str:
     return f"Step {number} of {len(OBJECT_STEPS)}: {OBJECT_STEPS[number - 1]}."
 
 
-@guarded("Automatic single-box object reconstruction")
-def reconstruct_object(
-    package: PreparedScanPackage,
-    preset_name: ObjectPresetName,
-    *,
-    progress: Callable[[str], None] | None = None,
-    retro_style: RetroStyle | None = None,
-) -> dict[str, str]:
-    """Generate/validate masks, align the scene, then reconstruct only the selected object.
+def ended_by_stop_signal(commands: list[dict[str, object]]) -> bool:
+    return bool(commands) and commands[-1].get("returncode") in (-signal.SIGTERM, -signal.SIGINT)
 
-    No human approval or hand-drawn 3D region is implied. All original photos are
-    retained, including unregistered views. GPU worker memory is released before
-    native reconstruction; service-level memory caps are configured separately.
+
+@dataclass(frozen=True)
+class Steps:
+    """Runs and records the native steps of one reconstruction, one at a time."""
+
+    execute: Callable[..., None]
+    stopped: Callable[[], bool]
+    commands: list[dict[str, object]]
+    settings: dict[str, object]
+    notify: Callable[[str], None]
+    deadline: float
+
+
+def make_steps(
+    package: ScanWorkspace, preset_name: ObjectPresetName, commands: list[dict[str, object]],
+    notify: Callable[[str], None], deadline: float, *,
+    run: Callable[..., subprocess.CompletedProcess] | None = None,
+    told_to_stop: Callable[[], bool] = lambda: False,
+) -> Steps:
+    """``run`` replaces ``subprocess.run`` for a caller that can itself stop a step, which
+    ``told_to_stop`` then reports.
     """
-    preset = OBJECT_PRESETS[preset_name]
-    root = package.scan_root
-    report = package.validation
-    if report.scan_mode != "object_scan":
-        raise ValueError("Automatic object presets require an Object scan")
-    if report.reconstruction_scope is not None:
-        raise ValueError("Single-box processing requires a new mask draft without active capture masks; existing masks are not overwritten")
-    if report.image_count < 3:
-        raise ValueError("Object reconstruction requires at least three photos")
-    metadata = load_scan_metadata(root / "metadata")
-    plan = load_mask_authoring_plan(root / "metadata", metadata.frames)
-    if plan is None:
-        raise ValueError("Automatic object processing requires a single_box selection")
-    seed_frame, _ = single_box_selection(plan)
-    for path in (root / "database.db", root / "sparse", root / "dense", root / "object_logs"):
-        if path.exists() or path.is_symlink():
-            raise ValueError("Automatic object processing requires a fresh reconstruction workspace")
-    started = perf_counter()
-    deadline = started + preset.time_limit_seconds
-    notify = progress or (lambda message: None)
-    notify(step_message(1))
-    generation = generate_mask_proposals(root, metadata.frames)
-    if generation is None:
-        raise MaskGenerationError("SAM2 did not generate a mask set")
-    decision = accept_automatic_masks(root)
-    package = validate_and_report_scan(root)
-    package.record_processing_step("mask_generation", {
-        "state":decision["state"], "generator":generation.generator,
-        "human_reviewed":False, "source_authoring_revision":generation.source_revision,
-        "frame_count":len(generation.frames), "elapsed_seconds":perf_counter()-started,
-    })
-    outputs = {"mask_generation_report":str(generation.report_path)}
-    for index, path in enumerate(generation.review_masks):
-        outputs[f"mask_review_{index}"] = str(root / path)
+    preset, root = OBJECT_PRESETS[preset_name], package.scan_root
     logs = root / "object_logs"
-    logs.mkdir()
-    commands: list[dict[str, object]] = []
     settings = {
         "preset":preset_name, **asdict(preset), "cpu_threads":4,
         "feature_max_image_size":FEATURE_IMAGE_MAX_SIZE, "feature_max_count":4096,
@@ -161,7 +140,7 @@ def reconstruct_object(
     }
 
     def stopped() -> bool:
-        return bool(commands) and commands[-1].get("returncode") in (-signal.SIGTERM, -signal.SIGINT)
+        return told_to_stop() or ended_by_stop_signal(commands)
 
     def execute(phase: str, command: list[str], cwd: Path = root,
                 environment: dict[str, str] | None = None, limit_seconds: float | None = None) -> None:
@@ -183,7 +162,7 @@ def reconstruct_object(
         phase_started = perf_counter()
         with (logs / f"{len(commands):02d}-{phase}.log").open("x") as log:
             try:
-                result = subprocess.run(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                result = (run or subprocess.run)(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
                                         timeout=remaining, **native_kwargs(),
                                         env={**os.environ, **environment} if environment else None)
             except subprocess.TimeoutExpired as error:
@@ -196,6 +175,21 @@ def reconstruct_object(
         if result.returncode:
             raise RuntimeError(f"Object {phase} failed; diagnostics preserved in object_logs")
 
+    return Steps(execute, stopped, commands, settings, notify, deadline)
+
+
+def prepare_photos(
+    package: ScanWorkspace, preset: ObjectPreset, image_count: int, steps: Steps,
+    gpu_free: Callable[[], None] = lambda: None,
+) -> None:
+    """Every step that uses all the photos and gives the same result whatever box is drawn.
+
+    Calls ``gpu_free`` when neither the steps still to come nor their fallbacks use the GPU.
+    """
+    root = package.scan_root
+    execute, stopped, commands = steps.execute, steps.stopped, steps.commands
+    notify, deadline = steps.notify, steps.deadline
+    logs = root / "object_logs"
     colmap = ColmapConfig(matcher="exhaustive_matcher", use_gpu=True)
     prepare_colmap_output_directories(root)
 
@@ -229,7 +223,7 @@ def reconstruct_object(
         every_pair = sparse[-2] + ["--FeatureMatching.num_threads","4"]
         matching = match_photos(root, every_pair, execute)
         package.record_processing_step("photo_matching", matching)
-        minimum_photos = max(3, math.ceil(report.image_count*.8))
+        minimum_photos = max(3, math.ceil(image_count*.8))
 
         def aligned_photos() -> int:
             return record_colmap_intake(root, groups, colmap, include_registration=True)["registered_image_count"]
@@ -250,10 +244,10 @@ def reconstruct_object(
             if stopped() or matching["matched"] == "every_pair":
                 raise
             aligned = 0
-        if matching["matched"] != "every_pair" and aligned < report.image_count*LIKELY_PAIRS_MINIMUM_ALIGNED:
+        if matching["matched"] != "every_pair" and aligned < image_count*LIKELY_PAIRS_MINIMUM_ALIGNED:
             # Match the pairs that were left out, then work out the camera positions again.
             package.record_processing_step("photo_matching", {**matching, "matched":"every_pair",
-                "reason":f"only {aligned} of {report.image_count} photos aligned from the likely pairs"})
+                "reason":f"only {aligned} of {image_count} photos aligned from the likely pairs"})
             execute("matching-rest", every_pair)
             shutil.rmtree(root/"sparse")
             prepare_colmap_output_directories(root)
@@ -273,7 +267,7 @@ def reconstruct_object(
         for name in ("database.db", "database.db-wal", "database.db-shm"):
             (root/name).unlink(missing_ok=True)
         shutil.rmtree(root/"sparse")
-        if shutil.disk_usage(root).free < report.image_count*FEATURE_BYTES_PER_PHOTO:
+        if shutil.disk_usage(root).free < image_count*FEATURE_BYTES_PER_PHOTO:
             raise RuntimeError("The disk is full; free some space and submit the scan again") from error
         # Small copies only save time, so start over from the photos themselves. When few
         # photos overlap, either kind of features can align a capture the other cannot.
@@ -281,6 +275,8 @@ def reconstruct_object(
         package.record_processing_step("photo_preparation", photo_preparation)
         prepare_colmap_output_directories(root)
         aligned_count = find_cameras(use_small_copies=False)
+    # Looking for cameras can go back to details and matching, so only now is this sure.
+    gpu_free()
     undistort = build_colmap_dense_commands(root,colmap)[0] + [
         "--max_image_size",str(preset.prepared_image_max_size), "--num_threads","4"]
     dense = root/"dense"
@@ -313,6 +309,72 @@ def reconstruct_object(
         execute("undistortion-colmap", undistort)
         package.record_processing_step("photo_straightening", {
             "photo_count":aligned_count, "colmap_photo_count":aligned_count, "reason":str(error)})
+
+
+@guarded("Automatic single-box object reconstruction")
+def reconstruct_object(
+    package: PreparedScanPackage,
+    preset_name: ObjectPresetName,
+    *,
+    progress: Callable[[str], None] | None = None,
+    retro_style: RetroStyle | None = None,
+    early: EarlyWork | None = None,
+) -> dict[str, str]:
+    """Generate/validate masks, align the scene, then reconstruct only the selected object.
+
+    No human approval or hand-drawn 3D region is implied. All original photos are
+    retained, including unregistered views. GPU worker memory is released before
+    native reconstruction; service-level memory caps are configured separately.
+    ``early`` is what was already done, or is still being done, without the box.
+    """
+    preset = OBJECT_PRESETS[preset_name]
+    root = package.scan_root
+    report = package.validation
+    if report.scan_mode != "object_scan":
+        raise ValueError("Automatic object presets require an Object scan")
+    if report.reconstruction_scope is not None:
+        raise ValueError("Single-box processing requires a new mask draft without active capture masks; existing masks are not overwritten")
+    if report.image_count < 3:
+        raise ValueError("Object reconstruction requires at least three photos")
+    metadata = load_scan_metadata(root / "metadata")
+    plan = load_mask_authoring_plan(root / "metadata", metadata.frames)
+    if plan is None:
+        raise ValueError("Automatic object processing requires a single_box selection")
+    seed_frame, _ = single_box_selection(plan)
+    for path in (root / "database.db", root / "sparse", root / "dense", root / "object_logs"):
+        if path.exists() or path.is_symlink():
+            raise ValueError("Automatic object processing requires a fresh reconstruction workspace")
+    started = perf_counter()
+    head_start = early.seconds if early is not None else 0.0
+    notify = progress or (lambda message: None)
+    if early is not None and early.follow(notify):
+        early.wait_for_gpu()
+    else:
+        notify(step_message(1))
+    masks_started = perf_counter()
+    generation = generate_mask_proposals(root, metadata.frames)
+    if generation is None:
+        raise MaskGenerationError("SAM2 did not generate a mask set")
+    decision = accept_automatic_masks(root)
+    package = validate_and_report_scan(root)
+    package.record_processing_step("mask_generation", {
+        "state":decision["state"], "generator":generation.generator,
+        "human_reviewed":False, "source_authoring_revision":generation.source_revision,
+        "frame_count":len(generation.frames), "elapsed_seconds":perf_counter()-masks_started,
+    })
+    outputs = {"mask_generation_report":str(generation.report_path)}
+    for index, path in enumerate(generation.review_masks):
+        outputs[f"mask_review_{index}"] = str(root / path)
+    prepared = early is not None and early.adopt(package, preset_name)
+    commands: list[dict[str, object]] = early.commands if prepared else []
+    # The limit covers all the work on a scan, whenever it was done.
+    deadline = started + preset.time_limit_seconds - (head_start if prepared else 0.0)
+    steps = make_steps(package, preset_name, commands, notify, deadline)
+    execute, settings = steps.execute, steps.settings
+    if not prepared:
+        (root / "object_logs").mkdir()
+        prepare_photos(package, preset, report.image_count, steps)
+    colmap = ColmapConfig()
 
     def export_cameras(source: Path, destination: Path) -> None:
         execute("mask-camera-export", [colmap.executable,"model_converter","--input_path",str(source),

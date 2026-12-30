@@ -16,22 +16,14 @@ from app.storage import safe_extract_zip
 
 
 @dataclass(frozen=True)
-class PreparedScanPackage:
-    scan_root: Path
-    validation: ScanValidationReport
-    report_path: Path
+class ScanWorkspace:
+    """A folder whose reconstruction steps are recorded in its processing.json."""
 
-    @property
-    def scan_id(self) -> str:
-        return validate_scan_id(self.validation.scan_id or self.scan_root.name)
+    scan_root: Path
 
     @property
     def metadata_dir(self) -> Path:
         return self.scan_root / "metadata"
-
-    @property
-    def manifest_path(self) -> Path:
-        return self.metadata_dir / "manifest.json"
 
     @property
     def processing_path(self) -> Path:
@@ -48,6 +40,20 @@ class PreparedScanPackage:
         payload["updated_at"] = datetime.now(timezone.utc).isoformat()
         self.processing_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
         return self.processing_path
+
+
+@dataclass(frozen=True)
+class PreparedScanPackage(ScanWorkspace):
+    validation: ScanValidationReport
+    report_path: Path
+
+    @property
+    def scan_id(self) -> str:
+        return validate_scan_id(self.validation.scan_id or self.scan_root.name)
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.metadata_dir / "manifest.json"
 
 
 def scan_id_from_path(path: Path) -> str:
