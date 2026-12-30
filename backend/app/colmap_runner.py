@@ -18,6 +18,7 @@ from app.scan_validator import SUPPORTED_IMAGE_SUFFIXES
 from app.heavy_work import guarded, native_kwargs
 
 FEATURE_IMAGE_MAX_SIZE = 1600
+SMALL_COPIES_PREFIX = ".feature-photos."
 _EXIF_IFD, _FOCAL_PLANE_X_RESOLUTION = 0x8769, 0xA20E
 _MAX_EXIF_BYTES = 65533  # One JPEG segment, the most Pillow can write back.
 _SIMPLE_RADIAL = 2  # COLMAP's default camera model: focal, center x, center y, distortion.
