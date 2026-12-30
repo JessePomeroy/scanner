@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from functools import partial
 import json
 import math
 import os
@@ -294,6 +293,9 @@ def _find_cameras_quickly(
     else:
         matching["matched"] = config.matcher
 
+    def execute_mapping(phase: str, command: list[str], **options: object) -> None:
+        execute(phase, command, environment=MAPPING_ENVIRONMENT, **options)
+
     def aligned_photos() -> int:
         return record_colmap_intake(scan_dir, groups, config, include_registration=True)["registered_image_count"]
 
@@ -303,8 +305,7 @@ def _find_cameras_quickly(
         scan_dir, mapper + ["--Mapper.num_threads", "4", "--Mapper.multiple_models", "0"],
         ["--Mapper.ba_global_frames_ratio", str(MAPPING_REFINE_GROWTH),
          "--Mapper.ba_global_points_ratio", str(MAPPING_REFINE_GROWTH)],
-        partial(execute, environment=MAPPING_ENVIRONMENT),
-        minimum_photos=minimum_photos, aligned_photos=aligned_photos, record=alignment.update)
+        execute_mapping, minimum_photos=minimum_photos, aligned_photos=aligned_photos, record=alignment.update)
     aligned = aligned_photos()
     if aligned < minimum_photos:
         raise RuntimeError(f"only {aligned} of {photo_count} photos aligned")
