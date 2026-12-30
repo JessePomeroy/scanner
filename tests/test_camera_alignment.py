@@ -22,8 +22,11 @@ PHONE_PHASES = ["mapping-phone-points", "mapping-phone-cameras", "mapping-phone-
 FEWER = ["--fewer-corrections", "2"]
 
 
-def write_scan(root: Path, frames: list[dict], unmatched: set[int] = frozenset()) -> None:
-    """A synthetic capture: phone positions plus perfect matches seen from those places."""
+def write_scan(root: Path, frames: list[dict], unmatched: set[int] = frozenset(), weak: int | None = None) -> None:
+    """A synthetic capture: phone positions plus perfect matches seen from those places.
+
+    The ``weak`` photo fits only 24 of its 40 matches: most, but too few to trust.
+    """
     (root / "metadata").mkdir()
     (root / "sparse").mkdir()
     (root / "metadata/frames.json").write_text(json.dumps(frames))
@@ -40,6 +43,8 @@ def write_scan(root: Path, frames: list[dict], unmatched: set[int] = frozenset()
         seen = (points - positions[name].center) @ positions[name].rotation.T
         pixels = np.zeros((40, 6), "<f4")
         pixels[:, :2] = seen[:, :2] / seen[:, 2:] * 1440 + (720, 960)
+        if index == weak:
+            pixels[24:, :2] += 300
         database.execute("INSERT INTO images VALUES (?, ?, 1)", (index + 1, name))
         database.execute("INSERT INTO keypoints VALUES (?, 40, 6, ?)", (index + 1, pixels.tobytes()))
         for other in range(index):
@@ -211,6 +216,13 @@ class PhoneStartTests(AlignmentFixture):
                 write_scan(self.root, orbit_frames())
                 self.assert_normal_way(reason, PHONE_PHASES)
                 self.assertIn("pairs_fitting", self.records[-1])
+
+    def test_one_photo_hanging_on_by_weak_matches_is_enough_to_reject_the_result(self):
+        write_scan(self.root, orbit_frames(), weak=4)
+        self.assert_normal_way("do not fit", PHONE_PHASES)
+        # Everything else looks right: only this photo's own share of matches shows it.
+        record = self.records[-1]
+        self.assertEqual((record["photos"], record["pairs_fitting"], record["worst_photo_fitting"]), (PHOTOS, 1, 0.6))
 
     def test_an_unreadable_result_is_thrown_away(self):
         write_scan(self.root, orbit_frames())
