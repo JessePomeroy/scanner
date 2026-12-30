@@ -50,7 +50,8 @@ class BackendCameraAcceptanceTests(unittest.TestCase):
             with patch.object(colmap_runner, "run_command", side_effect=fake_command) as run:
                 with self.assertRaisesRegex(ValueError, "missing.*b.jpg"):
                     colmap_runner.run_colmap_sparse_pipeline(root)
-            self.assertEqual(run.call_count, 1)
+            # From small copies, then from the photos themselves. Neither gets to matching.
+            self.assertEqual([call.args[0][1] for call in run.call_args_list], ["feature_extractor"] * 2)
 
     @unittest.skipUnless(os.environ.get("SCANNER_TEST_COLMAP"), "Set SCANNER_TEST_COLMAP for native intake verification")
     def test_native_mixed_resolution_masks_preserve_four_inputs_with_two_cameras(self):
