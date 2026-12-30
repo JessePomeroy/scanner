@@ -266,7 +266,9 @@ def build_openmvs_commands(scan_dir: Path, config: OpenMVSConfig | None = None) 
 
     # Interface-format native runs may save only the mesh PLY, not a mesh MVS.
     # Keep the calibrated camera scene and pass geometry explicitly at each stage.
-    texture_input_scene = scene if config.point_cloud_source == "colmap_fused" else dense_scene
+    # Cropping to a region writes no scene of its own.
+    crops_or_imports = config.region_path is not None or config.point_cloud_source == "colmap_fused"
+    texture_input_scene = unscoped_dense_scene if crops_or_imports else dense_scene
     texture_input_mesh = mesh_file
     if config.include_refine:
         refine = [config.refine_mesh, str(texture_input_scene), "--mesh-file", str(mesh_file)]

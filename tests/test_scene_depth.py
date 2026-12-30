@@ -58,6 +58,8 @@ class FakeTools:
         self.commands.append(command)
         if name == self.failing:
             raise subprocess.CalledProcessError(1, command)
+        if command[0].endswith("Mesh") and not Path(command[1]).is_file():
+            raise subprocess.CalledProcessError(1, command)
         if name == "image_undistorter":
             (self.dense / "images").mkdir(exist_ok=True)
             Image.new("RGB", (8, 6)).save(self.dense / "images/frame_000001.jpg")
@@ -68,6 +70,7 @@ class FakeTools:
         elif name == "stereo_fusion":
             write_cloud(self.dense / "fused.ply", 30_000)
         elif name == "InterfaceCOLMAP":
+            (self.dense / "scene.mvs").touch()
             if (self.dense / "fused.ply").is_file():
                 write_cloud(self.dense / "scene.ply", 30_000)
             if (self.dense / "stereo").is_dir():
@@ -77,7 +80,8 @@ class FakeTools:
             if self.openmvs_points is None or list(self.dense.glob("depth*.dmap")):
                 raise subprocess.CalledProcessError(1, command)
             write_cloud(self.output(command), self.openmvs_points)
-        elif name == "DensifyPointCloud":
+            self.output(command).with_suffix(".mvs").touch()
+        elif name == "DensifyPointCloud":  # Cropping writes the cloud but no scene.
             write_cloud(self.output(command), 12_000)
         elif name == "ReconstructMesh":
             write_cloud(self.dense / "scene_mesh.ply", 9)
