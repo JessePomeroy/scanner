@@ -108,7 +108,7 @@ roughly 15 to 30 minutes to reach the phone, and there is no live debugger.
 
 ## Settings
 
-The service unit in `deploy/systemd/` sets the first three. To change any of
+The service unit in `deploy/systemd/` sets the first four. To change any of
 them, edit the unit there and run `scripts/install_services.sh` again.
 
 | Variable | Meaning | Value |
@@ -116,6 +116,7 @@ them, edit the unit there and run `scripts/install_services.sh` again.
 | `SCANNER_SCANS_DIR` | Uploads, working files and job records | `backend/scans` |
 | `SCANNER_LIBRARY_DIR` | Where finished models are copied; unset means no copy | `~/ScannerModels` |
 | `SCANNER_OBJECT_UPLOADS` | `one_box` sends every Object upload through the box flow, including uploads from older phone builds | `one_box` |
+| `SCANNER_EARLY_START` | `on` starts on a scan while it waits for its box; unset does nothing before the box | `on` |
 | `SCANNER_SAM2_PYTHON`, `SCANNER_SAM2_CHECKPOINT` | SAM2 interpreter and model file | Not set; the code defaults to `backend/.venv-sam2/bin/python` and `backend/models/sam2.1_hiera_small.pt` |
 
 The unit caps the backend at 32 GiB of RAM with no swap. The reference scan

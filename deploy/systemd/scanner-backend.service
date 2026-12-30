@@ -11,6 +11,8 @@ Environment=SCANNER_SCANS_DIR=@REPO@/backend/scans
 Environment=SCANNER_LIBRARY_DIR=%h/ScannerModels
 # Object uploads from any phone build use the one-box flow.
 Environment=SCANNER_OBJECT_UPLOADS=one_box
+# Do the steps that need no box while a scan waits for one. Remove to turn off.
+Environment=SCANNER_EARLY_START=on
 Environment=PATH=%h/.local/bin:/opt/cuda/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=@REPO@/backend/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 # Reconstruction peaked near 6 GiB (Fast) and 20 GiB (Detailed) on the 138-photo

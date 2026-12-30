@@ -8,6 +8,7 @@ import shutil
 
 from app.artifacts import discover_standard_output_paths
 from app.colmap_runner import SMALL_COPIES_PREFIX
+from app.early_start import discard as discard_early_work
 from app.jobs import JobStore
 from app.scan_validator import find_scan_root, validate_scan_package
 from app.schemas import JobRecord, JobStatus
@@ -171,6 +172,8 @@ def _preserve_processing_workspace(
     # A forced stop leaves the small photo copies behind; the photos themselves are kept.
     for copies in destination.glob(f"*/{SMALL_COPIES_PREFIX}*"):
         shutil.rmtree(copies, ignore_errors=True)
+    for scan_root in destination.iterdir():
+        discard_early_work(scan_root)
     return record, destination
 
 

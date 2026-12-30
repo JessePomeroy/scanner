@@ -35,6 +35,10 @@ class JobLine:
             self._waiting.remove(turn)
             admission_freed.notify_all()
 
+    def is_empty(self) -> bool:
+        with admission_freed:
+            return not self._waiting
+
     def is_first(self, turn: Turn) -> bool:
         with admission_freed:
             return self._waiting[0] == turn

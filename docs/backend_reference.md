@@ -32,6 +32,14 @@ Behaviour worth knowing:
 - Only one heavy job runs at a time. A job that has its box waits for the
   computer and starts by itself, including after a backend restart. A job
   waiting for its box also survives a restart.
+- With `SCANNER_EARLY_START=on`, an idle computer does steps 2 to 5 for a scan
+  that still waits for its box, in a hidden `.early` folder of its workspace.
+  The job record does not change, and the box joins whatever step is running.
+  Any other job stops this work at once. A scan is prepared once per backend
+  start, only within a day of its upload and only with 20 GB of disk free, so a
+  box that is never drawn costs little. If the work failed, was stopped, or was
+  made for the other quality, the job does every step itself. The scan's
+  `metadata/processing.json` says which under `early_start`.
 - Progress arrives in the job `message` as `Step N of 9: ...`.
 - If the Blender files cannot be made, the job still completes with the OBJ
   bundle and its message says so.
