@@ -76,6 +76,8 @@ struct CaptureMaskEditorView: View {
     }
 
     private func appendPoint(_ point: CGPoint, in size: CGSize) {
+        // A longer outline would be accepted here, and the scan would then fail at its first photo.
+        guard polygon.count < CaptureMaskRasterizer.maximumPointCount else { return }
         guard size.width > 0, size.height > 0 else { return }
         let normalized = NormalizedMaskPoint(
             x: Double(min(max(point.x / size.width, 0), 1)),

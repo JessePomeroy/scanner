@@ -78,6 +78,8 @@ Command-line entry points:
   source to round-trip the custom ZIP writer through Python `zipfile`.
 - `verify_capture_mask_mapper.swift`: verify identity, aspect-fill crop, and
   invalid-dimension behavior for preview-to-JPEG mask coordinates.
+- `verify_capture_mask_editor.swift`: verify that the outline screen's layers do
+  not grow with the outline.
 - `verify_reconstruction_job_client.swift`: exercise the iOS job client through
   mock HTTP and in-memory adapters.
 - `verify_scan_upload_client.swift`: verify multipart ZIP construction, shared

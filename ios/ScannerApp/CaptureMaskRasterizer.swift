@@ -83,6 +83,8 @@ enum CaptureMaskRasterizerError: Error, Equatable {
 /// Converts a normalized keep polygon into an 8-bit grayscale PNG.
 /// White pixels are reconstructed; black pixels are excluded.
 struct CaptureMaskRasterizer {
+    static let maximumPointCount = 4_096
+
     func pngData(
         for polygon: [NormalizedMaskPoint],
         width: Int,
@@ -111,7 +113,7 @@ struct CaptureMaskRasterizer {
         }
         for region in regions {
             try validate(region.points)
-            guard region.points.count <= 4_096 else {
+            guard region.points.count <= Self.maximumPointCount else {
                 throw CaptureMaskRasterizerError.invalidRegionSet
             }
         }
