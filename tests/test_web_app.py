@@ -261,6 +261,12 @@ Node.prototype.addEventListener = function (type, call, options) {
 const local = new Map();   // object URL -> the photo's bytes
 URL.createObjectURL = (blob) => { const url = `blob:${local.size}`; local.set(url, blob); return url; };
 URL.revokeObjectURL = () => {};
+const decoded = [];        // the photos the page asked the browser to shrink
+globalThis.createImageBitmap = async (photo, options) => {
+  decoded.push([Buffer.from(await photo.arrayBuffer()).toString("latin1"), options.resizeWidth]);
+  return {width: 960, height: 720, close() {}};
+};
+Object.assign(Node.prototype, {getContext: () => ({drawImage() {}}), toBlob(done) { done(new Blob(["small"])); }});
 AbortSignal.timeout = () => undefined;
 globalThis.history = {pushState: (state, title, hash) => { location.hash = hash; }};
 location.hash = "#/";
@@ -333,7 +339,9 @@ class BoxDuringUploadTests(unittest.TestCase):
         source.mkdir()
         phone_scan(source, **scan)
         for path in (source / "images").iterdir():  # The fixture's photos are not JPEGs.
-            Image.open(path).convert("RGB").save(path, "JPEG")
+            exif = Image.Exif()
+            exif[274] = 6  # "Turn me": the computer ignores it, so the page must too.
+            Image.open(path).convert("RGB").save(path, "JPEG", exif=exif)
         if change:
             change(source)
         archive = source.parent / "scan.zip"
@@ -441,7 +449,8 @@ class BoxDuringUploadTests(unittest.TestCase):
     def test_a_box_pressed_during_the_upload_is_sent_by_itself_once_it_can_be(self):
         self.run_page(self.scan_zip(), """
           await choose();
-          assert.match(picture().src, /^blob:/);
+          assert.equal(await local.get(picture().src).text(), "small");
+          assert.deepEqual([decoded[0][0].slice(0, 2), decoded[0][0].includes("Exif"), decoded[0][1]], ["\\xff\\xd8", false, 960]);
           assert.match(byId("home-upload").textContent, /^Sending0%Cancel/);
           await draw();
           button().fire("click");
@@ -522,6 +531,16 @@ class BoxDuringUploadTests(unittest.TestCase):
           await idle();
           assert.equal(picture().src, `/scans/job/photos/${SERVED[1]}?max_size=1280`);
         """)
+
+    def test_a_browser_that_cannot_shrink_a_photo_gets_the_box_screen_after_the_upload(self):
+        for missing in ("delete globalThis.createImageBitmap;", "Node.prototype.toBlob = (done) => done(null);"):
+            with self.subTest(missing):
+                self.run_page(self.scan_zip(), missing + """
+                  await choose();
+                  assert.equal(picture(), undefined);
+                  await uploads[0].finish();
+                  assert.equal(location.hash, "#/scan/job");
+                """)
 
     def test_cancel_removes_the_box_screen_and_sends_nothing(self):
         self.run_page(self.scan_zip(), """

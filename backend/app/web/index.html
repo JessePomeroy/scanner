@@ -66,8 +66,7 @@
   .tag.bad { color: var(--warn); }
 
   .photo { position: relative; display: block; width: fit-content; max-width: 100%; margin: 0 auto 12px; touch-action: none; user-select: none; -webkit-user-select: none; cursor: crosshair; border-radius: 10px; overflow: hidden; background: var(--track); }
-  /* Boxes are in the photo's stored pixels, which is also how the computer serves it. */
-  .photo img { display: block; max-width: 100%; max-height: 62vh; pointer-events: none; image-orientation: none; }
+  .photo img { display: block; max-width: 100%; max-height: 62vh; pointer-events: none; }
   .box { position: absolute; border: 3px solid #ffffff; outline: 2px solid var(--accent); box-shadow: 0 0 0 9999px rgba(0, 0, 0, .45); border-radius: 4px; display: none; }
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   .seg label { padding: 9px 14px; cursor: pointer; min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
@@ -344,7 +343,7 @@ async function zipPhotos(file) {
     sure(head.getUint32(0, true) === 0x04034b50);
     const from = entry.start + 30 + head.getUint16(26, true) + head.getUint16(28, true);
     const part = file.slice(from, from + entry.size, "image/jpeg");
-    // A slice stays on disk until it is shown.
+    // A slice stays on disk until it is read.
     return entry.method === 0 ? part
       : new Response(part.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
   };
@@ -357,6 +356,25 @@ async function zipPhotos(file) {
   sure(frames.length && frames.every((frame) => Number.isInteger(frame.id)
     && /^images\/[^/]+\.jpe?g$/i.test(frame.image) && readable(root + frame.image)));
   return {photos: frames.map((frame) => ({frame_id: frame.id, name: root + frame.image})), open};
+}
+
+// The photo as the computer serves it: its stored pixels, which is what a box is measured
+// in, without a turn its EXIF may ask for; and small, because a few full photos on screen
+// one after another take more memory than a phone has.
+async function preview(photo) {
+  const bytes = new DataView(await photo.arrayBuffer());
+  let start = 0;
+  while ([0xffe0, 0xffe1].includes(bytes.getUint16(start + 2))) start += 2 + bytes.getUint16(start + 4);
+  bytes.setUint16(start, 0xffd8);
+  // In one piece: Firefox cannot shrink a photo put together from several.
+  const plain = new Blob([new Uint8Array(bytes.buffer, start)], {type: "image/jpeg"});
+  const bitmap = await createImageBitmap(plain, {resizeWidth: 960, resizeQuality: "medium"});
+  const canvas = el("canvas", {width: bitmap.width, height: bitmap.height});
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const small = await new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.9));
+  canvas.width = 0;  // Safari frees a canvas late otherwise.
+  return small;
 }
 
 function cancelUpload() {
@@ -611,7 +629,7 @@ function boxCard(owner, photos) {
     let source = address(at);
     if (owner.open) {
       // If the file can no longer be read, the computer has the photo after the upload.
-      const local = await owner.open(photos[at].name).catch(() => null);
+      const local = await owner.open(photos[at].name).then(preview).catch(() => null);
       if (at !== index) return;
       if (local) source = URL.createObjectURL(local);
       URL.revokeObjectURL(image.src);
