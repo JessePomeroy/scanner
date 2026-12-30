@@ -395,6 +395,15 @@ registered-camera JSON, and continuation checkpoint as downloadable artifacts.
 The iPhone uploader enables this flow by default. In Jobs, open the sparse PLY,
 adjust the cyan box, then tap **Save & Continue**.
 
+This sparse alignment works like an Object scan's: it finds details in photo
+copies of at most 1600 pixels, matches the photos likely to show the same thing
+as well as neighbors in capture order, and starts from the phone's own positions
+when they fit. Each part steps aside alone when the capture does not suit it. If a
+step fails or fewer than 80% of the photos align, everything starts over with
+COLMAP's own settings and full-size photos, which need about 6 GB of free
+graphics memory. Scans with feature masks always use those. `camera_steps` in
+`metadata/processing.json` names the way used and the reason.
+
 Mask use is explicit through `mask_profile`. The iPhone requests
 `scene_geometry`: COLMAP feature extraction sees each complete photo for stable
 alignment, while reviewed masks constrain COLMAP fusion, OpenMVS
