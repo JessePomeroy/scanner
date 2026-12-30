@@ -526,8 +526,8 @@ async function scan(id) {
     return failedScreen(job);
   } else if (job.status === "validated") {
     return show(`plain:${id}`, el("div", {class: "card"}, el("h2", {}, "Uploaded"),
-      el("p", {class: "muted"}, "This scan was only checked. Upload it again from this page to make a model."),
-      deleteButton(job)));
+      el("p", {class: "muted"}, "This scan was only checked."),
+      el("div", {class: "row"}, againButton(job, "Make 3D model"), deleteButton(job))));
   } else {
     progressScreen(job);
   }
@@ -840,15 +840,29 @@ async function resultScreen(job) {
     links.length ? el("div", {class: "downloads"}, links) : el("p", {class: "muted"}, "No downloadable files were published."),
     library ? el("p", {class: "muted small"}, "Also saved on the computer in ", el("code", {}, library)) : null,
     el("p", {class: "muted small"}, `${when(job)}${job.image_count ? ` · ${job.image_count} photos` : ""}`)),
-    el("div", {class: "row"}, deleteButton(job)));
+    el("div", {class: "row"}, againButton(job, "Make again"), deleteButton(job)));
 }
 
 function failedScreen(job) {
   show(`fail:${job.scan_id}`, el("div", {class: "card"},
     el("h2", {}, "This scan did not finish"),
-    el("p", {class: "error"}, job.message || "The computer did not say why."),
-    el("p", {class: "muted small"}, "Nothing was lost on the phone. You can upload the same scan again.")),
-    el("div", {class: "row"}, el("a", {class: "button", href: "#/"}, "All scans"), deleteButton(job)));
+    el("p", {class: "error"}, job.message || "The computer did not say why.")),
+    el("div", {class: "row"}, againButton(job, "Try again"),
+      el("a", {class: "button", href: "#/"}, "All scans"), deleteButton(job)));
+}
+
+function againButton(job, label) {
+  const button = el("button", {onclick: async () => {
+    button.disabled = true;
+    try {
+      const made = await api(`/scans/${job.scan_id}/again`, {method: "POST"});
+      if (atScan(job.scan_id)) location.hash = `#/scan/${made.scan_id}`;
+    } catch (error) {
+      button.disabled = false;
+      alert(error.message);
+    }
+  }}, label);
+  return button;
 }
 
 function deleteButton(job) {

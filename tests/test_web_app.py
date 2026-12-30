@@ -78,13 +78,13 @@ class WebAppTests(unittest.TestCase):
             ("GET", "/scans/summary"), ("GET", "/scans/{scan_id}"),
             ("POST", "/uploads"), ("PATCH", "/uploads/{upload_id}"), ("DELETE", "/uploads/{upload_id}"),
             ("POST", "/uploads/{upload_id}/resume"), ("POST", "/uploads/{upload_id}/finish"),
-            ("DELETE", "/scans/{scan_id}"), ("GET", "/scans/{scan_id}/photos"),
+            ("DELETE", "/scans/{scan_id}"), ("POST", "/scans/{scan_id}/again"), ("GET", "/scans/{scan_id}/photos"),
             ("GET", "/scans/{scan_id}/photos/{frame_id}"), ("POST", "/scans/{scan_id}/object-box"),
             ("GET", "/scans/{scan_id}/artifacts"), ("GET", "/scans/{scan_id}/thumbnail"),
             ("GET", "/scans/{scan_id}/files/{relative_path:path}"),
         }
         self.assertTrue(called <= routes, called - routes)
-        for fragment in ("/photos", "/object-box", "/artifacts", "/thumbnail", "/files/", "/scans/summary?limit=50",
+        for fragment in ("/photos", "/object-box", "/artifacts", "/thumbnail", "/files/", "/again", "/scans/summary?limit=50",
                          "run_reconstruction=true&object_preset=preview"):
             self.assertIn(fragment, page)
         # No third-party script, style or font: the page must work with no internet.
@@ -241,6 +241,91 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 409)
         self.assertTrue(archive.is_file())
         self.assertTrue((self.main.PROCESSING_DIR / "job/capture/images").is_dir())
+
+    def again(self, scan_id="job"):
+        """Ask for another run and do its background work, as the server does after answering."""
+        from fastapi import BackgroundTasks
+        background = BackgroundTasks()
+        record = self.main.scan_again(scan_id, background)
+        self.assertEqual((record.status, record.stage), ("processing", "queued"))
+        task, = background.tasks
+        task.func(*task.args, **task.kwargs)
+        return self.jobs.read(record.scan_id)
+
+    def test_again_makes_a_second_scan_from_the_stored_package(self):
+        archive = self.paused()
+        done = self.finish()
+        made = self.again()
+        self.assertNotEqual(made.scan_id, "job")
+        self.assertEqual((made.status, made.stage, made.image_count), ("processing", "awaiting_box", done.image_count))
+        copy = self.main.INCOMING_DIR / f"{made.scan_id}.zip"
+        self.assertTrue(copy.samefile(archive))
+        self.assertEqual(self.jobs.read("job"), done)
+        self.assertEqual(self.main.list_scan_photos(made.scan_id), self.main.list_scan_photos("job"))
+        # Either scan can go without taking the other's package.
+        self.main.delete_scan("job")
+        self.assertTrue(zipfile.is_zipfile(copy))
+        self.assertEqual(self.finish(made.scan_id).status, "complete")
+        self.assertEqual(self.again(made.scan_id).stage, "awaiting_box")
+
+    def test_again_works_after_a_failure_and_after_a_check_but_not_while_a_scan_is_active(self):
+        from fastapi import HTTPException
+        archive = self.paused()
+        with self.assertRaises(HTTPException) as refused:
+            self.again()
+        self.assertEqual(refused.exception.status_code, 409)
+        self.jobs.update("job", status="failed", message="Interrupted.")
+        self.assertEqual(self.again().stage, "awaiting_box")
+        self.jobs.create("checked")
+        (self.main.INCOMING_DIR / "checked.zip").write_bytes(archive.read_bytes())
+        self.assertEqual(self.main.validate_uploaded_scan("checked", self.main.INCOMING_DIR / "checked.zip").status,
+                         "validated")
+        self.assertEqual(self.again("checked").stage, "awaiting_box")
+
+    def test_again_without_a_usable_package_asks_for_an_upload_and_leaves_nothing(self):
+        from fastapi import HTTPException
+        archive = self.paused()
+        self.jobs.update("job", status="failed", message="No.")
+
+        def refused(status):
+            with self.assertRaises(HTTPException) as error:
+                self.again()
+            self.assertEqual(error.exception.status_code, status)
+            self.assertEqual([job.scan_id for job in self.jobs.list()], ["job"])
+            self.assertLessEqual({path.name for path in self.main.INCOMING_DIR.iterdir()}, {"job.zip"})
+
+        with patch.object(self.main.os, "link", side_effect=PermissionError("no links here")):
+            refused(500)
+        # Deleted from another tab between the check and the link.
+        with patch.object(self.main.os, "link", side_effect=FileNotFoundError("gone")):
+            refused(404)
+        with patch.object(self.jobs, "update", side_effect=OSError("disk full")):
+            refused(500)
+        outside = self.root / "outside.zip"
+        archive.rename(outside)
+        refused(404)
+        archive.symlink_to(outside)
+        refused(404)
+
+    def test_again_sends_a_scene_scan_through_the_phone_review_not_the_box(self):
+        source = self.root / "scene/capture"
+        source.mkdir(parents=True)
+        phone_scan(source, mode="scene_scan")
+        archive = self.main.INCOMING_DIR / "scene.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            for path in sorted(source.rglob("*")):
+                if path.is_file():
+                    output.write(path, path.relative_to(source.parent))
+        self.jobs.create("scene")
+        # The page sends every upload to the box step, which refuses a Scene scan.
+        self.main.process_scan("scene", archive, True, True, object_preset="preview")
+        self.assertIn("Scene mode", self.jobs.read("scene").message)
+        with patch.object(self.main, "_process_scan") as started:
+            made = self.again("scene")
+        started.assert_called_once()
+        self.assertEqual(started.call_args.args, (
+            made.scan_id, self.main.INCOMING_DIR / f"{made.scan_id}.zip", True, True,
+            "auto_roi", False, True, "scene_geometry"))
 
     def test_delete_removes_a_failed_workspace_and_never_follows_a_link(self):
         self.paused()

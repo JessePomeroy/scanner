@@ -20,6 +20,7 @@ This is the flow the README describes; the page at `/` is a client of it.
 | `POST /scans/{id}/object-box` | Start the job. JSON body: `{"frame_id": 1, "box": [x0, y0, x1, y1]}` in 0-1 coordinates of that saved photo, plus optional `preset`, `export_style` and `retro_triangles` that override the upload's choices. |
 | `GET /scans/{id}/thumbnail?max_size=256` | The finished model's preview, else the first photo. |
 | `GET /scans/{id}/artifacts`, `GET /scans/{id}/files/{path}` | List and download results: `model_blend`, `model_glb`, `model_preview`, `textured_bundle`, and the `retro_*` files. |
+| `POST /scans/{id}/again` | Make a new scan from the stored package of a finished or failed one and answer with its job record, like an upload would. An active scan answers 409; 404 means the package is gone and must be uploaded. |
 | `DELETE /scans/{id}` | Remove a finished or not-yet-started scan's upload, working files and record. The library copy is kept. A running job answers 409. |
 
 Behaviour worth knowing:
