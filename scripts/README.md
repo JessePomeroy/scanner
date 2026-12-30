@@ -94,6 +94,8 @@ Command-line entry points:
   revision errors in the iPhone client.
 - `verify_mask_review_client.swift`: verify bounded mask-review evidence,
   quality-count validation, safe endpoints, and approve/reject job responses.
+- `verify_scene_coverage_markers.swift`: verify that the live path and surface
+  markers, updated piece by piece, match a full redraw.
 
 Initialize the official benchmark evidence record before running any Linux
 reconstruction command:
