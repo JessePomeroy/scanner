@@ -59,6 +59,9 @@ MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
 # Refine all cameras together each time the model doubles, not after every 10% of
 # growth (COLMAP's default of 1.1). They are always refined once more at the end.
 MAPPING_REFINE_GROWTH = 2.0
+# Building the surface mostly weighs millions of independent sight lines, so more
+# threads finish it sooner. The mesh came out byte-identical with 4, 8 and 12.
+SURFACE_THREADS = 8
 
 # Plain-language progress shown to the person waiting. Native phases map onto
 # these steps so the count stays fixed whatever the capture's photo sizes are.
@@ -230,6 +233,11 @@ def reconstruct_object(
         if phase == config.reconstruct_mesh:
             budget = inspect_openmvs_dense_cloud(root, config)
             package.record_processing_step("density_budget", budget.as_dict())
+            try:
+                execute(phase, command + ["--max-threads",str(SURFACE_THREADS)], cwd=root/"dense")
+                continue
+            except RuntimeError:
+                pass  # Try once more with four threads, like the other steps.
         if phase == config.texture_mesh:
             stage_openmvs_texture_masks(root/"dense/masks", root/"dense/images")
             command += ["--max-texture-size","4096"]
