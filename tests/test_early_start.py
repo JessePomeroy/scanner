@@ -61,6 +61,7 @@ if step == "feature_extractor":
     names = Path(options["--image_list_path"]).read_text().split()
     size = next(frame["resolution"] for frame in frames if frame["image"] == "images/" + names[0])
     with sqlite3.connect(options["--database_path"]) as db:
+        db.execute("PRAGMA synchronous = OFF")
         db.execute("CREATE TABLE IF NOT EXISTS cameras (camera_id INTEGER PRIMARY KEY, width INTEGER, height INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS images (name TEXT, camera_id INTEGER)")
         camera = db.execute("INSERT INTO cameras VALUES (NULL, ?, ?)", size).lastrowid
@@ -95,6 +96,8 @@ class EarlyStartTests(unittest.TestCase):
         self.main = main
         self.enterContext(isolated_heavy_work())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # A busy disk can hold up one flush for many seconds, and no test here is about that.
+        self.enterContext(patch.object(os, "fsync", lambda descriptor: None))
         for setting in ("INCOMING_DIR", "PROCESSING_DIR", "COMPLETED_DIR", "FAILED_DIR"):
             directory = self.root / setting.lower()
             directory.mkdir()
