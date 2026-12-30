@@ -272,6 +272,8 @@ globalThis.history = {pushState: (state, title, hash) => { location.hash = hash;
 location.hash = "#/";
 const ZIP = fs.readFileSync(process.env.SCAN_ZIP);
 const file = new File([ZIP], "scan.zip");
+let leaving = null;
+globalThis.window.addEventListener = (type, call) => { if (type === "beforeunload") leaving = call; };
 let stage = "queued", uploads = [], answers = [], polls = 0;
 globalThis.XMLHttpRequest = class {
   constructor() { this.upload = {}; uploads.push(this); }
@@ -541,6 +543,21 @@ class BoxDuringUploadTests(unittest.TestCase):
                   await uploads[0].finish();
                   assert.equal(location.hash, "#/scan/job");
                 """)
+
+    def test_leaving_the_page_is_questioned_only_while_the_scan_is_being_sent(self):
+        self.run_page(self.scan_zip(), """
+          const questioned = () => { let asked = false; leaving({preventDefault() { asked = true; }}); return asked; };
+          assert.equal(questioned(), false);
+          await choose();
+          await draw();
+          button().fire("click");
+          assert.equal(questioned(), true);
+          await uploads[0].drop();
+          assert.equal(questioned(), true);
+          await pass(5000);
+          await uploads[1].finish();
+          assert.equal(questioned(), false);
+        """)
 
     def test_cancel_removes_the_box_screen_and_sends_nothing(self):
         self.run_page(self.scan_zip(), """

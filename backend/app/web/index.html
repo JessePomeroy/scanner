@@ -873,6 +873,8 @@ function route() {
 window.addEventListener("hashchange", route);
 // Back online, or back to this tab: refresh now rather than at the next poll.
 window.addEventListener("online", refreshHome);
+// Closing the page ends an upload, even one whose box has already been sent off.
+window.addEventListener("beforeunload", (event) => { if (uploading && !uploading.error) event.preventDefault(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshHome(); });
 route();
 </script>
