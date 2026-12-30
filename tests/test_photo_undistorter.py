@@ -170,6 +170,24 @@ class PhotoUndistorterTests(unittest.TestCase):
         self.assertIn("truncated", left_out["b.jpg"])
         self.assertEqual(missing_photos(self.root / "dense"), ["b.jpg"])
 
+    def test_a_photo_that_does_not_fit_in_memory_is_left_out_alone(self):
+        for name in ("a.jpg", "b.jpg", "c.jpg"):
+            noise((120, 160)).save(self.photos / name)
+
+        def straighten_with_little_memory(bands, source, target):
+            if source.width == 121:
+                raise MemoryError
+            return straighten(bands, source, target)
+
+        noise((121, 160)).save(self.photos / "b.jpg")
+        self.write_models([SOURCE, (2, 2, 121, 160, (130, 60, 80, 0.02))], [TARGET, (2, *TARGET[1:])],
+                          [("a.jpg", 1), ("b.jpg", 2), ("c.jpg", 1)])
+        with patch("app.photo_undistorter.straighten", side_effect=straighten_with_little_memory):
+            left_out = undistort_photos(self.photos, self.root / "sparse", self.root / "dense", 2)
+        self.assertEqual(list(left_out), ["b.jpg"])
+        self.assertIn("MemoryError", left_out["b.jpg"])
+        self.assertEqual(missing_photos(self.root / "dense"), ["b.jpg"])
+
     def test_cameras_colmap_treats_differently_are_left_to_it(self):
         noise((120, 160)).save(self.photos / "a.jpg")
         for label, target, reason in (("enlarged", (1, 1, 121, 160, (131, 130, 60.5, 80)), "enlarges"),
@@ -381,22 +399,45 @@ class PipelineUndistortionTests(unittest.TestCase):
                 self.assertEqual((self.root / "dense/stereo/fusion.cfg").read_text(), "a.jpg\nb.jpg\nc.jpg\n")
                 self.assertEqual(self.recorded()["colmap_photo_count"], 2)
 
-    def test_unreadable_cameras_start_the_step_over_with_colmap_alone(self):
+    def test_missing_or_unreadable_cameras_start_the_step_over_with_colmap_alone(self):
+        for label in ("unreadable", "missing", "not written"):
+            with self.subTest(label):
+                for name in ("dense", "object_logs", "sparse"):
+                    shutil.rmtree(self.root / name, ignore_errors=True)
+
+                def native(command):
+                    if "app.photo_undistorter" in command:
+                        return 1
+                    if "image_undistorter" in command:
+                        if str(self.root / "images") in command:
+                            self.assertEqual(list((self.root / "dense").iterdir()), [])
+                        elif label == "not written":
+                            return 1
+                        self.model()
+                        if label == "missing":
+                            shutil.rmtree(self.root / "dense/sparse")
+                        else:
+                            (self.root / "dense/sparse/cameras.bin").write_bytes(b"new format")
+
+                command = self.run_until_mask_conversion(native)[-1][0]
+                self.assertNotIn("--image_list_path", command)
+                self.assertEqual(self.phases[-1], ("undistortion-colmap", "succeeded"))
+                self.assertEqual(self.phases[0][1], "failed" if label == "not written" else "succeeded")
+                self.assertEqual(self.recorded()["colmap_photo_count"], self.recorded()["photo_count"])
+                self.assertTrue(self.recorded()["reason"])
+
+    def test_an_unknown_lens_model_leaves_every_photo_to_colmap(self):
         def native(command):
             if "app.photo_undistorter" in command:
                 return 1
             if "image_undistorter" in command:
-                if str(self.root / "images") in command:
-                    self.assertEqual(list((self.root / "dense").iterdir()), [])
                 self.model()
-                (self.root / "dense/sparse/cameras.bin").write_bytes(b"new format")
+                if "--image_list_path" in command:
+                    self.finish(*self.listed(command))
 
         command = self.run_until_mask_conversion(native)[-1][0]
-        self.assertNotIn("--image_list_path", command)
-        self.assertEqual(self.phases, [("undistortion-cameras", "succeeded"), ("undistortion", "failed"),
-                                       ("undistortion-colmap", "succeeded")])
-        self.assertEqual(self.recorded()["colmap_photo_count"], self.recorded()["photo_count"])
-        self.assertTrue(self.recorded()["reason"])
+        self.assertEqual(self.listed(command), ["a.jpg", "b.jpg", "c.jpg"])
+        self.assertEqual(self.recorded()["colmap_photo_count"], 3)
 
     def test_a_full_disk_ends_the_job_with_a_clear_reason_instead_of_trying_colmap(self):
         def native(command):
