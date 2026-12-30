@@ -6,6 +6,157 @@ struct StubScanUploadTransport: ScanUploadTransport {
     func upload(for request: URLRequest, fromFile bodyURL: URL) async throws -> (Data, URLResponse) {
         try await handler(request, bodyURL)
     }
+
+    /// A backend from before resumable uploads.
+    func send(_ request: URLRequest, body: Data?) async throws -> (Data, URLResponse) {
+        try answer(404, to: request)
+    }
+}
+
+func answer(_ status: Int, _ body: Any? = nil, to request: URLRequest) throws -> (Data, URLResponse) {
+    (
+        try body.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data(),
+        HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+    )
+}
+
+/// Stands in for the backend's uploads and for the network in front of them.
+actor FakeComputer: ScanUploadTransport {
+    enum Trouble {
+        case fine
+        case dropAfter(Int)
+        case loseAnswer
+        case offline
+        case refuse(Int)
+        /// Does what was asked, but answers this instead.
+        case answer(Int, String)
+        case answerOffset(Int)
+        case forgetUpload
+        case hang
+    }
+
+    private var troubles: [String: [Trouble]]
+    private var uploads: [String: (size: Int, bytes: Data)] = [:]
+    /// The scans made from parts.
+    private(set) var scans: [String: Data] = [:]
+    /// The scans sent in one request.
+    private(set) var wholeScans: [(request: URLRequest, body: Data)] = []
+    private(set) var log: [String] = []
+    private(set) var receivedBytes = 0
+    private(set) var options: [String: String] = [:]
+
+    /// `troubles` are met in order by the requests of each kind:
+    /// open, part, resume, finish, delete, ask, whole.
+    init(_ troubles: [String: [Trouble]] = [:]) {
+        self.troubles = troubles
+    }
+
+    var openUploadCount: Int { uploads.count }
+
+    private func nextTrouble(_ kind: String) -> Trouble? {
+        log.append(kind)
+        return troubles[kind]?.isEmpty == false ? troubles[kind]!.removeFirst() : nil
+    }
+
+    func upload(for request: URLRequest, fromFile bodyURL: URL) async throws -> (Data, URLResponse) {
+        switch nextTrouble("whole") {
+        case .refuse(let code): return try answer(code, to: request)
+        case .offline: throw URLError(.notConnectedToInternet)
+        default: break
+        }
+        wholeScans.append((request, try Data(contentsOf: bodyURL)))
+        return try answer(200, ["scan_id": "whole", "status": "processing", "stage": "queued"], to: request)
+    }
+
+    func send(_ request: URLRequest, body: Data?) async throws -> (Data, URLResponse) {
+        let url = request.url!
+        let query = Dictionary(uniqueKeysWithValues: (
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        ).map { ($0.name, $0.value ?? "") })
+        let last = url.lastPathComponent
+        let kind: String
+        let id: String
+        switch (request.httpMethod, last) {
+        case ("PATCH", _): (kind, id) = ("part", last)
+        case ("DELETE", _): (kind, id) = ("delete", last)
+        case ("GET", _):
+            (kind, id) = ("ask", last)
+            guard body == nil, url.path == "/api/scans/\(last)" else {
+                throw ScanUploadVerificationError.assertionFailed("Unexpected question \(url)")
+            }
+        case (_, "resume"), (_, "finish"): (kind, id) = (last, url.deletingLastPathComponent().lastPathComponent)
+        default: (kind, id) = ("open", "")
+        }
+
+        var body = body ?? Data()
+        var losesAnswer = false
+        var replacement: (Int, String)?
+        switch nextTrouble(kind) {
+        case .dropAfter(let count): (body, losesAnswer) = (body.prefix(count), true)
+        case .loseAnswer: losesAnswer = true
+        case .offline: throw URLError(.notConnectedToInternet)
+        case .refuse(let code): return try answer(code, to: request)
+        case .answer(let code, let text): replacement = (code, text)
+        case .answerOffset(let offset): return try answer(200, ["offset": offset], to: request)
+        case .forgetUpload: uploads[id] = nil
+        case .hang: try await Task.sleep(for: .seconds(60))
+        case .fine, nil: break
+        }
+
+        var status: Int
+        var reply: Any?
+        switch kind {
+        case "open":
+            let new = UUID().uuidString.lowercased()
+            uploads[new] = (Int(query["size"]!)!, Data())
+            options = query.filter { $0.key != "size" }
+            status = 200
+            reply = ["upload_id": new, "offset": 0] as [String: Any]
+        case "part":
+            if let upload = uploads[id], upload.bytes.count == Int(query["offset"]!) {
+                receivedBytes += body.count
+                uploads[id]!.bytes += body
+                status = 200
+                reply = ["offset": uploads[id]!.bytes.count]
+            } else {
+                status = uploads[id] == nil ? 404 : 409
+            }
+        case "resume":
+            status = uploads[id] == nil ? 404 : 200
+            reply = uploads[id].map { ["offset": $0.bytes.count] }
+        case "finish":
+            if let upload = uploads[id], upload.bytes.count == upload.size {
+                scans[id] = upload.bytes
+                uploads[id] = nil
+            }
+            status = scans[id] != nil ? 200 : uploads[id] == nil ? 404 : 409
+            reply = scans[id] == nil ? nil : ["scan_id": id, "status": "processing", "stage": "queued"]
+        case "ask":
+            status = scans[id] != nil ? 200 : 404
+            reply = scans[id] == nil ? nil : ["scan_id": id, "status": "processing", "stage": "queued"]
+        default:
+            status = scans[id] != nil ? 409 : uploads.removeValue(forKey: id) == nil ? 404 : 200
+            reply = status == 200 ? ["deleted": id] : nil
+        }
+        if losesAnswer { throw URLError(.networkConnectionLost) }
+        if let (code, text) = replacement {
+            return (Data(text.utf8), try answer(code, to: request).1)
+        }
+        return try answer(status, reply, to: request)
+    }
+}
+
+actor DelayCounter {
+    private(set) var count = 0
+    func add() { count += 1 }
+}
+
+actor Gate {
+    private var isOpen = false
+    func open() { isOpen = true }
+    func wait() async {
+        while !isOpen { try? await Task.sleep(for: .milliseconds(1)) }
+    }
 }
 
 actor UploadBodyCapture {
@@ -288,6 +439,8 @@ struct VerifyScanUploadClient {
             "Expected partial multipart cleanup after construction cancellation"
         )
 
+        try await verifyResumableUploads()
+
         let memoryClient = InMemoryScanUploadClient { _, _ in job }
         let store = ScanUploadStore(client: memoryClient)
         await store.upload(
@@ -322,7 +475,273 @@ struct VerifyScanUploadClient {
             "Expected backend validation detail"
         )
 
+        try await verifyAutoLock(archiveURL: archiveURL, job: job)
+
         print("Verified scan upload client contract")
+    }
+
+    private static func verifyResumableUploads() async throws {
+        let part = 8 * 1024 * 1024
+        var bytes = Data(count: 2 * part + 12_345)
+        bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+        let archiveURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scanner-resumable-\(UUID().uuidString).zip")
+        try bytes.write(to: archiveURL)
+        defer { try? FileManager.default.removeItem(at: archiveURL) }
+        let earlierBodies = try multipartBodyURLs()
+
+        func send(to computer: FakeComputer, delays: DelayCounter = DelayCounter()) async throws -> ReconstructionJob {
+            try await HTTPScanUploadClient(transport: computer, retryDelay: { _ in await delays.add() })
+                .uploadScan(
+                    archiveURL: archiveURL,
+                    baseURL: URL(string: "http://127.0.0.1:8000/api")!,
+                    maskProfile: .objectForeground
+                )
+        }
+
+        let calm = FakeComputer()
+        let calmJob = try await send(to: calm)
+        let calmLog = await calm.log
+        try require(await calm.scans == [calmJob.scanID: bytes], "Expected the exact ZIP")
+        try require(calmLog == ["open", "part", "part", "part", "finish"], "Unexpected requests \(calmLog)")
+        try require(
+            await calm.options == [
+                "run_reconstruction": "true", "run_dense": "true", "run_openmvs": "true",
+                "scope_mode": "auto_roi", "mask_profile": "object_foreground", "review_scope": "true",
+            ],
+            "Expected the options of a whole upload"
+        )
+
+        typealias Troubles = [String: [FakeComputer.Trouble]]
+        let page = "<html>Sign in</html>"
+        func always(_ troubles: FakeComputer.Trouble...) -> [FakeComputer.Trouble] {
+            (0..<99).flatMap { _ in troubles }
+        }
+
+        // The parts become the scan. What happens on the way, and how many bytes may be sent in all.
+        let stories: [(String, Troubles, Int)] = [
+            ("drops in the middle", ["part": [.dropAfter(3_000_000), .dropAfter(5), .dropAfter(0)]], bytes.count),
+            ("lost answers", ["part": [.loseAnswer, .loseAnswer]], bytes.count),
+            ("offline for a while", [
+                "part": [.offline, .offline, .offline], "resume": [.offline, .refuse(503), .offline],
+            ], bytes.count),
+            ("offline for minutes", [
+                "part": [.dropAfter(9)], "resume": Array(always(.offline).prefix(25)),
+            ], bytes.count),
+            ("backend restarting", ["part": [.refuse(503)], "finish": [.refuse(502)]], bytes.count),
+            ("another connection still open", ["part": [.dropAfter(7), .refuse(409)]], bytes.count),
+            ("partial file gone", ["part": [.dropAfter(part), .dropAfter(9)], "resume": [.forgetUpload]], bytes.count + part),
+            ("answer to finish lost", ["finish": [.loseAnswer, .offline]], bytes.count),
+            // The scan exists although the answer to finish says nothing of the kind.
+            ("answer to finish unreadable", ["finish": [.answer(200, page)]], bytes.count),
+            ("error after the scan was made", ["finish": [.answer(500, "")]], bytes.count),
+            ("offline while asking for the scan", [
+                "finish": [.answer(500, "")], "delete": [.offline], "ask": [.offline, .refuse(503)],
+            ], bytes.count),
+            ("lost, then refused", ["finish": [.loseAnswer, .refuse(422)]], bytes.count),
+            ("lost, then unknown", ["finish": [.loseAnswer, .refuse(404)], "resume": [.refuse(404)]], bytes.count),
+        ]
+        for (story, troubles, mostBytes) in stories {
+            let computer = FakeComputer(troubles)
+            let job = try await send(to: computer)
+            let received = await computer.receivedBytes
+            try require(await computer.scans == [job.scanID: bytes], "\(story): expected the exact ZIP, once")
+            try require(await computer.wholeScans.isEmpty, "\(story): expected no second scan")
+            try require(await computer.openUploadCount == 0, "\(story): expected no leftovers")
+            try require(received <= mostBytes, "\(story): sent \(received) bytes")
+        }
+
+        // The app cannot use the answers and no scan exists: one whole request, as ever.
+        var fallbacks: [(String, Troubles)] = []
+        for code in [400, 401, 405, 411, 413, 415, 422, 429, 500, 501] {
+            fallbacks.append(("open refused with \(code)", ["open": [.refuse(code)]]))
+            fallbacks.append(("first part refused with \(code)", ["part": [.refuse(code)]]))
+            fallbacks.append(("resume refused with \(code)", ["part": [.dropAfter(5)], "resume": [.refuse(code)]]))
+            fallbacks.append(("finish refused with \(code)", ["finish": [.refuse(code)]]))
+        }
+        let odderFallbacks: [(String, Troubles)] = [
+            ("no resumable uploads", ["open": [.refuse(404)]]),
+            ("open unreadable", ["open": [.answer(200, page)]]),
+            ("first part unreadable", ["part": [.answer(200, page)]]),
+            ("later part refused", ["part": [.dropAfter(part), .refuse(500)]]),
+            ("resume unreadable", ["part": [.dropAfter(5)], "resume": [.answer(200, page)]]),
+            ("part answers a byte never sent", ["part": [.answerOffset(part + 1)]]),
+            ("resume answers a byte never sent", ["part": [.dropAfter(5)], "resume": [.answerOffset(1 << 40)]]),
+            ("negative offset", ["part": [.answerOffset(-1)]]),
+            ("parts never accepted", ["part": always(.refuse(409))]),
+            ("parts never stored", ["part": always(.dropAfter(0))]),
+            ("parts answered but not stored", ["part": always(.answerOffset(0))]),
+            ("partial file gone every time", [
+                "part": always(.fine, .dropAfter(5)), "resume": always(.forgetUpload),
+            ]),
+            ("finish never accepted", ["finish": always(.refuse(409))]),
+            ("offline while asking for the scan", [
+                "finish": [.refuse(500)], "delete": [.offline, .loseAnswer], "ask": [.offline],
+            ]),
+            ("discarding fails too", ["part": [.refuse(500)], "delete": [.refuse(500)]]),
+        ]
+        for (story, troubles) in fallbacks + odderFallbacks {
+            let computer = FakeComputer(troubles)
+            let job = try await send(to: computer)
+            let whole = await computer.wholeScans
+            try require(job.scanID == "whole" && whole.count == 1, "\(story): expected one whole request")
+            try requireWholeRequest(whole[0], archiveURL: archiveURL, bytes: bytes, story)
+            try require(await computer.scans.isEmpty, "\(story): expected no second scan")
+            try require(
+                await computer.openUploadCount == (["open unreadable", "discarding fails too"].contains(story) ? 1 : 0),
+                "\(story): expected the partial file to be removed"
+            )
+        }
+        try require(try multipartBodyURLs() == earlierBodies, "Expected no copies of the ZIP to be left")
+
+        // The whole request is sent once, and what it answers counts.
+        let refusing = FakeComputer(["part": [.refuse(500)], "whole": [.refuse(413)]])
+        do {
+            _ = try await send(to: refusing)
+            throw ScanUploadVerificationError.assertionFailed("Expected the whole request to be refused")
+        } catch ScanUploadClientError.httpStatus(413) {
+            try require(await refusing.log == ["open", "part", "delete", "whole"], "Expected one whole request")
+        }
+
+        // Nobody says whether the scan exists: an error, never a second scan.
+        let silent: [(String, Troubles)] = [
+            ("nothing readable", ["finish": [.answer(200, page)], "delete": [.answer(200, page)], "ask": [.answer(200, page)]]),
+            ("cannot delete", ["finish": [.refuse(500)], "delete": [.refuse(405)]]),
+            ("another upload deleted", ["finish": [.refuse(500)], "delete": [.answer(200, "{}")]]),
+            ("cannot ask", ["finish": [.answer(500, "")], "ask": [.refuse(500)]]),
+            ("gone from the network", [
+                "finish": [.answer(500, "")], "delete": always(.offline),
+            ]),
+        ]
+        for (story, troubles) in silent {
+            let computer = FakeComputer(troubles)
+            do {
+                _ = try await send(to: computer)
+                throw ScanUploadVerificationError.assertionFailed("\(story): expected an error")
+            } catch is ScanUploadClientError {
+                try require(await computer.wholeScans.isEmpty, "\(story): expected no second scan")
+            }
+        }
+
+        // A full disk and an unreachable computer are reported at once.
+        for (kind, count) in [("open", 1), ("part", 2)] {
+            let full = FakeComputer([kind: [.refuse(507)]])
+            do {
+                _ = try await send(to: full)
+                throw ScanUploadVerificationError.assertionFailed("Expected a full disk")
+            } catch ScanUploadClientError.httpStatus(507) {
+                try require(await full.log.count == count, "A full disk must not be tried again")
+            }
+        }
+        let delays = DelayCounter()
+        do {
+            _ = try await send(to: FakeComputer(["open": [.offline]]), delays: delays)
+            throw ScanUploadVerificationError.assertionFailed("Expected an unreachable computer")
+        } catch is URLError {
+            try require(await delays.count == 0, "An unreachable computer must not be waited for")
+        }
+
+        // A connection that never comes back ends with its error.
+        let unreachable = FakeComputer(["part": always(.offline), "resume": always(.offline)])
+        do {
+            _ = try await send(to: unreachable, delays: delays)
+            throw ScanUploadVerificationError.assertionFailed("Expected to give up")
+        } catch is URLError {
+            try require(await delays.count == 30, "Expected 30 attempts")
+            try require(await unreachable.wholeScans.isEmpty, "Expected no whole request without a connection")
+        }
+
+        // Cancelling, while sending or while waiting, removes the partial file.
+        for trouble in [FakeComputer.Trouble.hang, .offline] {
+            let computer = FakeComputer(["part": [trouble]])
+            let task = Task {
+                try await HTTPScanUploadClient(transport: computer).uploadScan(
+                    archiveURL: archiveURL, baseURL: URL(string: "http://127.0.0.1:8000/api")!
+                )
+            }
+            while await !computer.log.contains("part") { try await Task.sleep(for: .milliseconds(5)) }
+            task.cancel()
+            do {
+                _ = try await task.value
+                throw ScanUploadVerificationError.assertionFailed("Expected cancellation")
+            } catch is CancellationError {
+                try require(await computer.log.last == "delete", "Expected the partial file to be removed")
+                try require(await computer.openUploadCount == 0, "Expected no leftovers after cancelling")
+                try require(await computer.wholeScans.isEmpty, "Expected no whole request after cancelling")
+            }
+        }
+    }
+
+    /// The one request this app has always sent, to the byte. Only the boundary is random.
+    private static func requireWholeRequest(
+        _ sent: (request: URLRequest, body: Data),
+        archiveURL: URL,
+        bytes: Data,
+        _ story: String
+    ) throws {
+        let headers = sent.request.allHTTPHeaderFields ?? [:]
+        let boundary = headers["Content-Type"]?.components(separatedBy: "boundary=").last ?? ""
+        try require(boundary.hasPrefix("ScannerBoundary-"), "\(story): expected a boundary")
+        try require(
+            sent.request.url?.absoluteString == "http://127.0.0.1:8000/api/scans"
+                + "?run_reconstruction=true&run_dense=true&run_openmvs=true"
+                + "&scope_mode=auto_roi&mask_profile=object_foreground&review_scope=true",
+            "\(story): unexpected address \(String(describing: sent.request.url))"
+        )
+        try require(
+            sent.request.httpMethod == "POST" && sent.request.timeoutInterval == 600
+                && sent.request.cachePolicy == .reloadIgnoringLocalCacheData,
+            "\(story): unexpected request settings"
+        )
+        try require(
+            headers == [
+                "Accept": "application/json",
+                "Content-Type": "multipart/form-data; boundary=\(boundary)",
+                "Content-Length": String(sent.body.count),
+            ],
+            "\(story): unexpected headers \(headers)"
+        )
+        let start = "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; "
+            + "filename=\"\(archiveURL.lastPathComponent)\"\r\nContent-Type: application/zip\r\n\r\n"
+        try require(
+            sent.body == Data(start.utf8) + bytes + Data("\r\n--\(boundary)--\r\n".utf8),
+            "\(story): unexpected body"
+        )
+    }
+
+    /// The phone may lock itself again only when the last upload has ended.
+    @MainActor
+    private static func verifyAutoLock(archiveURL: URL, job: ReconstructionJob) async throws {
+        var changes: [Bool] = []
+        let pause = AutoLockPause { changes.append($0) }
+        let gates = [Gate(), Gate()]
+        let stores = gates.map { gate in
+            ScanUploadStore(client: InMemoryScanUploadClient { _, _ in
+                await gate.wait()
+                return job
+            }, autoLockPause: pause)
+        }
+        let uploads = stores.map { store in
+            Task { await store.upload(archiveURL: archiveURL, baseURLString: "https://example.com") }
+        }
+        while !stores.allSatisfy(\.isUploading) { await Task.yield() }
+        // A second tap does nothing, and does not end the pause of the first.
+        await stores[0].upload(archiveURL: archiveURL, baseURLString: "https://example.com")
+        try require(changes == [true], "Expected one pause for two uploads, got \(changes)")
+        await gates[0].open()
+        await uploads[0].value
+        try require(changes == [true], "The first upload to end must not end the pause of the other")
+        await gates[1].open()
+        await uploads[1].value
+        try require(changes == [true, false], "Expected the phone to lock itself again, got \(changes)")
+
+        let failing = ScanUploadStore(
+            client: InMemoryScanUploadClient { _, _ in throw URLError(.timedOut) },
+            autoLockPause: pause
+        )
+        await failing.upload(archiveURL: archiveURL, baseURLString: "https://example.com")
+        await failing.upload(archiveURL: archiveURL, baseURLString: "")
+        try require(changes == [true, false, true, false], "Expected a failed upload to end its pause")
     }
 
     private static func jobPayload(scanID: String, status: String, message: String) -> Data {
@@ -345,10 +764,10 @@ struct VerifyScanUploadClient {
     }
 
     private static func require(
-        _ condition: @autoclosure () -> Bool,
+        _ condition: Bool,
         _ message: String
     ) throws {
-        if !condition() {
+        if !condition {
             throw ScanUploadVerificationError.assertionFailed(message)
         }
     }

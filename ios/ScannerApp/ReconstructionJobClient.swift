@@ -182,6 +182,14 @@ enum ReconstructionJobClientError: LocalizedError, Equatable {
 
 enum ReconstructionBackendEndpoint {
     static func scansURL(baseURL: URL) throws -> URL {
+        try url("scans", baseURL: baseURL)
+    }
+
+    static func uploadsURL(baseURL: URL) throws -> URL {
+        try url("uploads", baseURL: baseURL)
+    }
+
+    private static func url(_ path: String, baseURL: URL) throws -> URL {
         guard let scheme = baseURL.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
               let host = baseURL.host,
@@ -192,7 +200,7 @@ enum ReconstructionBackendEndpoint {
         if scheme == "http" && !isLocalHost(host) {
             throw ReconstructionJobClientError.insecureNonLocalURL
         }
-        return baseURL.appendingPathComponent("scans", isDirectory: false)
+        return baseURL.appendingPathComponent(path, isDirectory: false)
     }
 
     private static func isLocalHost(_ rawHost: String) -> Bool {
