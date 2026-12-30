@@ -309,10 +309,11 @@ class EarlyStartTests(unittest.TestCase):
                     hold, scan_id = self.hold(step), f"{step}-{how.__name__}"
                     self.upload(scan_id)
                     self.wait_for(lambda: step in self.calls())
-                    before = self.calls()
+                    before, tried = self.calls(), self.main.early_start._running.commands
+                    count = len(tried)
                     how(scan_id, step, hold)
                     self.assertIsNone(self.main.early_start._running)
-                    self.assertEqual(self.calls(), before)
+                    self.assertEqual((self.calls(), len(tried)), (before, count))
                     self.assertFalse(list(self.main.PROCESSING_DIR.glob(f"{scan_id}/*/{FOLDER}")))
                     hold.unlink(missing_ok=True)
 
