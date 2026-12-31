@@ -146,7 +146,7 @@ Run it again after a system upgrade replaces OpenCV, OpenImageIO or libjxl. Unti
 then every command that used the old version stops with `error while loading
 shared libraries`, and each new model fails.
 
-The script applies four OpenMVS patches from `scripts/toolchain`:
+The script applies these OpenMVS patches from `scripts/toolchain`:
 
 - `openmvs-2.4.0-opencv5.patch` lets 2.4.0 compile with OpenCV 5 and Boost 1.89
   or newer.
@@ -159,6 +159,11 @@ The script applies four OpenMVS patches from `scripts/toolchain`:
 - `openmvs-2.4.0-merge-pieces.patch` makes `TextureMesh` compare each piece of
   photo only with pieces of the same photo before it joins overlapping ones. The
   result is the same.
+- `openmvs-2.4.0-pack-pieces.patch` makes `TextureMesh` try each size of photo
+  piece once per step while it fills a texture page (`--patch-packing-heuristic
+  100`), instead of every piece. The layout is the one it gives with one thread.
+  For Objects, which pack fewer pieces another way, it uses one thread: sharing out
+  so little work took longer whenever other programs kept the processor busy.
 
 Do not install neural packages into CachyOS's system Python, and do not
 unattendedly install changing AUR recipes. The current Arch CUDA package can be
