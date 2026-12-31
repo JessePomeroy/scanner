@@ -145,7 +145,7 @@ class SceneCameraTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "metadata/colmap_intake.json").read_text())["registered_image_count"], PHOTOS)
 
     def test_photos_in_order_are_matched_after_the_likely_pairs(self):
-        def likely(root, matcher, execute, *, pair_lists):
+        def likely(root, matcher, execute, *, candidates, pair_lists):
             self.assertEqual(pair_lists, self.root.resolve() / "metadata")
             execute("matching-nearby", [matcher[0], "matches_importer"])
             return {"matched": "likely_pairs"}

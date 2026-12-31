@@ -72,6 +72,7 @@ class PhotoPairTests(unittest.TestCase):
     def test_large_captures_grow_with_the_photo_count_not_its_square(self):
         names = self.capture(orbit_frames(600))
         self.assertLessEqual(len(likely_pairs(self.root, names)), 600 * (MAXIMUM_CANDIDATES + 1))
+        self.assertLessEqual(len(likely_pairs(self.root, names, 20)), 600 * 21)
 
     def test_photos_without_a_position_are_paired_with_every_photo(self):
         frames = orbit_frames(80)

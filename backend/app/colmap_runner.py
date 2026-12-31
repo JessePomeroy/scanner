@@ -37,8 +37,11 @@ MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
 # Refine all cameras together each time the model doubles, not after every 10% of
 # growth (COLMAP's default of 1.1). They are always refined once more at the end.
 MAPPING_REFINE_GROWTH = 2.0
-# A Scene has no single subject to fill the photos, so keep COLMAP's own limit.
+# An Object scan's 4,096 details per photo leave a Scene with a quarter fewer 3D points
+# than before, so keep COLMAP's own limit. Matching so many is slow, but 20 likely
+# partners per photo already place the cameras as well as comparing every pair.
 _SCENE_FEATURES_PER_PHOTO = 8192
+_SCENE_MATCHING_CANDIDATES = 20
 
 RecordStep = Callable[[str, dict[str, object]], object]
 
@@ -286,7 +289,8 @@ def _find_cameras_quickly(
     restore_colmap_photo_pixels(scan_dir, groups)
     photo_count = record_colmap_intake(scan_dir, groups, config)["input_image_count"]
 
-    report["photo_matching"] = matching = match_photos(scan_dir, matcher, execute, pair_lists=scan_dir / "metadata")
+    report["photo_matching"] = matching = match_photos(
+        scan_dir, matcher, execute, candidates=_SCENE_MATCHING_CANDIDATES, pair_lists=scan_dir / "metadata")
     if matching["matched"] == "likely_pairs":
         # Also match photos taken one after another, in case the phone was wrong about its place.
         execute("matching", matcher)
