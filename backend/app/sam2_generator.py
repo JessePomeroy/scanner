@@ -51,13 +51,17 @@ class Sam2Runtime:
             raise MaskGenerationError("SAM2 worker is not installed; follow the SAM2 backend setup in README.md")
         if self.timeout_seconds <= 0:
             raise MaskGenerationError("SAM2 worker timeout must be positive")
-        verify_checkpoint(self.checkpoint)
+        check_checkpoint_file(self.checkpoint)
+
+
+def check_checkpoint_file(path: Path) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise MaskGenerationError("SAM2 checkpoint is missing or unsafe; follow the SAM2 backend setup in README.md")
 
 
 def verify_checkpoint(path: Path) -> None:
     """Only the pinned public checkpoint is accepted; uploads cannot select model code."""
-    if path.is_symlink() or not path.is_file():
-        raise MaskGenerationError("SAM2 checkpoint is missing or unsafe; follow the SAM2 backend setup in README.md")
+    check_checkpoint_file(path)
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     if digest != SAM2_CHECKPOINT_SHA256:
@@ -134,6 +138,8 @@ class Sam2MaskGenerator:
                 except OSError as error:
                     raise MaskGenerationError("Unable to start the installed SAM2 worker") from error
                 if completed.returncode != 0:
+                    # The worker refuses any other model file; say so when that is the reason.
+                    verify_checkpoint(self.runtime.checkpoint)
                     raise MaskGenerationError("SAM2 worker failed; inspect metadata/sam2_worker.log in the preserved package")
                 if worker_report.is_symlink() or not worker_report.is_file() or worker_report.stat().st_size > 1024*1024:
                     raise MaskGenerationError("SAM2 worker did not produce a bounded result report")

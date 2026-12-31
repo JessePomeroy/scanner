@@ -11,10 +11,11 @@ import json
 import math
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 from time import perf_counter
-from typing import Callable
+from typing import Callable, Sequence
 import zipfile
 
 from app.artifacts import bundle_textured_mesh
@@ -25,7 +26,7 @@ from app.storage import safe_extract_zip
 REPO = Path(__file__).resolve().parents[2]
 PREPARE = REPO / "scripts/blender/prepare_scan_asset.py"
 PREVIEW = REPO / "scripts/blender/model_preview.py"
-MAX_IMAGES_TXT_BYTES = 512 * 1024 * 1024
+MAX_IMAGES_BYTES = 512 * 1024 * 1024
 
 
 def read_camera_view(images_txt: Path, preferred_name: str) -> dict[str, object] | None:
@@ -35,7 +36,7 @@ def read_camera_view(images_txt: Path, preferred_name: str) -> dict[str, object]
     it aligned; otherwise the first aligned photo. The preview is then rendered
     from a direction the person actually photographed.
     """
-    if images_txt.is_symlink() or not images_txt.is_file() or images_txt.stat().st_size > MAX_IMAGES_TXT_BYTES:
+    if images_txt.is_symlink() or not images_txt.is_file() or images_txt.stat().st_size > MAX_IMAGES_BYTES:
         return None
     chosen: tuple[str, list[float]] | None = None
     expect_pose = True
@@ -64,9 +65,29 @@ def read_camera_view(images_txt: Path, preferred_name: str) -> dict[str, object]
                 chosen = (name, values)
             if Path(name).name == preferred_name:
                 break
-    if chosen is None:
+    return _camera_view(*chosen) if chosen is not None else None
+
+
+def read_binary_camera_view(images_bin: Path, preferred_name: str) -> dict[str, object] | None:
+    """``read_camera_view`` for the preferred photo only, from the model COLMAP itself writes."""
+    if images_bin.is_symlink() or not images_bin.is_file() or images_bin.stat().st_size > MAX_IMAGES_BYTES:
         return None
-    name, (qw, qx, qy, qz, tx, ty, tz) = chosen
+    data = images_bin.read_bytes()
+    (count,), offset = struct.unpack_from("<Q", data), 8
+    for _ in range(count):
+        # Image id, rotation and translation, camera id, name, 2D points.
+        end = data.index(b"\0", offset + 64)
+        name = data[offset + 64:end].decode()
+        if Path(name).name == preferred_name:
+            pose = struct.unpack_from("<7d", data, offset + 4)
+            return _camera_view(name, pose) if all(math.isfinite(value) for value in pose) else None
+        (points,) = struct.unpack_from("<Q", data, end + 1)
+        offset = end + 9 + 24 * points
+    return None
+
+
+def _camera_view(name: str, pose: Sequence[float]) -> dict[str, object] | None:
+    qw, qx, qy, qz, tx, ty, tz = pose
     norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
     if norm == 0:
         return None
@@ -87,6 +108,14 @@ def export_camera_view(
     *, timeout_seconds: float = 120,
 ) -> dict[str, object] | None:
     """Best effort: any problem returns None and the preview uses a default view."""
+    try:
+        view = read_binary_camera_view(sparse_model / "images.bin", preferred_name)
+    except (OSError, ValueError, struct.error):
+        view = None
+    if view is not None:
+        return view
+    # COLMAP reads what the lines above could not, and lists photos in order when
+    # the preferred one did not align.
     try:
         work_dir.mkdir(parents=True, exist_ok=False)
         with (work_dir / "export.log").open("x") as log:
@@ -123,6 +152,10 @@ def export_blender_model(
     Only outputs that passed reopening are returned. A failed attempt keeps its
     logs and partial files in ``destination``; the source is hash-checked before
     and after. RAM caps belong to the enclosing service.
+
+    The GLB is first written with triangles sharing their corners, which is
+    several times smaller. If that attempt fails in any way, both files are made
+    again with every corner stored separately.
     """
     source = source.absolute()
     destination = destination.absolute()
@@ -146,7 +179,7 @@ def export_blender_model(
     def record() -> None:
         state_path.write_text(json.dumps(state, indent=2, allow_nan=False))
 
-    def execute(name: str, arguments: list[str]) -> None:
+    def execute(name: str, arguments: list[str], log_name: str) -> None:
         notify(f"Blender files: {name}.")
         remaining = deadline - perf_counter()
         if remaining <= 0:
@@ -157,7 +190,7 @@ def export_blender_model(
         commands.append(entry)
         record()
         phase_start = perf_counter()
-        with (destination / f"{name}.log").open("x") as log:
+        with (destination / log_name).open("x") as log:
             try:
                 result = subprocess.run(command, cwd=destination, stdout=log, stderr=subprocess.STDOUT,
                                         timeout=remaining, **native_kwargs())
@@ -167,12 +200,12 @@ def export_blender_model(
         entry.update(state="succeeded" if result.returncode == 0 else "failed",
                      elapsed_seconds=perf_counter() - phase_start, returncode=result.returncode)
         if result.returncode:
-            raise RuntimeError(f"Blender {name} failed; inspect {name}.log in the preserved output")
+            raise RuntimeError(f"Blender {name} failed; inspect {log_name} in the preserved output")
 
-    try:
-        record()
-        blend, glb = destination / "model.blend", destination / "model.glb"
-        preview, report = destination / "preview.png", destination / "verification.json"
+    blend, glb = destination / "model.blend", destination / "model.glb"
+    preview, report = destination / "preview.png", destination / "verification.json"
+
+    def build(suffix: str, export_options: list[str], check_options: list[str]) -> None:
         with tempfile.TemporaryDirectory(prefix=".source-", dir=destination) as temporary:
             work = Path(temporary)
             # The bundler validates every OBJ/MTL/texture dependency with no-follow
@@ -193,17 +226,28 @@ def export_blender_model(
             # camera positions stay valid for the preview.
             execute("prepare", ["--python", str(PREPARE), "--", str(private / source.name), str(blend),
                                 "--export-glb", str(glb), "--obj-forward-axis", "Y", "--obj-up-axis", "Z",
-                                "--origin", "none", "--set-units", "NONE"])
-        arguments = ["--python", str(PREVIEW), "--", str(blend), str(glb), str(preview), str(report)]
+                                "--origin", "none", "--set-units", "NONE", *export_options],
+                    f"prepare{suffix}.log")
+        arguments = ["--python", str(PREVIEW), "--", str(blend), str(glb), str(preview), str(report), *check_options]
         if view is not None:
             view_path = destination / "view.json"
             view_path.write_text(json.dumps(view, allow_nan=False))
             arguments += ["--view", str(view_path)]
-        execute("verify", arguments)
+        execute("verify", arguments, f"verify{suffix}.log")
         if json.loads(report.read_text()).get("status") != "passed":
             raise ValueError("Blender files did not pass reopening checks")
         if any(sha256(source.parent / name) != digest for name, digest in hashes.items()):
             raise ValueError("Source reconstruction changed while making the Blender files")
+
+    try:
+        record()
+        try:
+            build("", ["--share-glb-vertices"], ["--match-surface"])
+        except (RuntimeError, ValueError) as error:
+            state["shared_vertices_error"] = str(error)
+            for path in (blend, glb, preview, report):
+                path.unlink(missing_ok=True)
+            build("-separate", [], [])
         outputs = {"model_blend": str(blend), "model_glb": str(glb),
                    "model_preview": str(preview), "model_verification": str(report)}
         for name, path in outputs.items():

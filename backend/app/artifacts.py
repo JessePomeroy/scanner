@@ -368,7 +368,9 @@ def bundle_textured_mesh(
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".textured-", suffix=".zip", delete=False) as file:
             temporary = Path(file.name)
         try:
-            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
+            # Level 3 makes the ZIP a third smaller than level 1 for a fraction of a
+            # second; higher levels take longer and save almost nothing more.
+            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as archive:
                 for name, source in files.items():
                     source.seek(0)
                     with archive.open(name, "w", force_zip64=True) as target:
