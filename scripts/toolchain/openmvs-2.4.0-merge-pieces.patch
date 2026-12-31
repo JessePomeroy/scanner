@@ -1,0 +1,95 @@
+diff --git a/libs/MVS/SceneTexture.cpp b/libs/MVS/SceneTexture.cpp
+index 66f31d2..184b014 100644
+--- a/libs/MVS/SceneTexture.cpp
++++ b/libs/MVS/SceneTexture.cpp
+@@ -2062,29 +2062,70 @@ void MeshTexture::GenerateTexture(bool bGlobalSeamLeveling, bool bLocalSeamLevel
+ 		}
+ 	}
+ 
+-	// merge texture patches with overlapping rectangles
+-	for (unsigned i=0; i<texturePatches.size()-1; ++i) {
+-		TexturePatch& texturePatchBig = texturePatches[i];
+-		for (unsigned j=1; j<texturePatches.size(); ++j) {
+-			if (i == j)
+-				continue;
+-			TexturePatch& texturePatchSmall = texturePatches[j];
+-			if (texturePatchBig.label != texturePatchSmall.label)
+-				continue;
+-			if (!RectsBinPack::IsContainedIn(texturePatchSmall.rect, texturePatchBig.rect))
++	// merge texture patches with overlapping rectangles;
++	// only patches of the same image can be merged, so compare only those, and drop
++	// the merged ones at the end, as there can be hundreds of thousands of patches
++	if (texturePatches.size() > 1) {
++		const FIndex numPatches(texturePatches.size());
++		std::unordered_map<Label, std::vector<FIndex>> labelPatches;
++		FOREACH(i, texturePatches)
++			labelPatches[texturePatches[i].label].push_back(i);
++		std::vector<bool> merged(numPatches, false);
++		const auto NextPatch = [&](FIndex i) {
++			do ++i; while (i < numPatches && merged[i]);
++			return i;
++		};
++		FIndex numRemaining(numPatches), idxBig(0);
++		for (FIndex i=0; i+1<numRemaining && idxBig<numPatches; ++i, idxBig=NextPatch(idxBig)) {
++			// the first patch is never merged into another one
++			FIndex idxLast(0);
++			bool bNextBig;
++			do {
++				bNextBig = false;
++				TexturePatch& texturePatchBig = texturePatches[idxBig];
++				const std::vector<FIndex>& candidates = labelPatches[texturePatchBig.label];
++				for (auto it=std::upper_bound(candidates.begin(), candidates.end(), idxLast); it!=candidates.end(); ++it) {
++					const FIndex idxSmall(*it);
++					if (idxSmall == idxBig || merged[idxSmall])
++						continue;
++					TexturePatch& texturePatchSmall = texturePatches[idxSmall];
++					if (!RectsBinPack::IsContainedIn(texturePatchSmall.rect, texturePatchBig.rect))
++						continue;
++					// translate texture coordinates
++					const TexCoord offset(texturePatchSmall.rect.tl()-texturePatchBig.rect.tl());
++					for (const FIndex idxFace: texturePatchSmall.faces) {
++						TexCoord* texcoords = faceTexcoords.data()+idxFace*3;
++						for (int v=0; v<3; ++v)
++							texcoords[v] += offset;
++					}
++					// join faces lists
++					texturePatchBig.faces.JoinRemove(texturePatchSmall.faces);
++					merged[idxSmall] = true;
++					--numRemaining;
++					if (idxSmall < idxBig) {
++						// the big patch moves one place down the remaining patches,
++						// so compare the patches that are left with the next one
++						idxLast = idxSmall;
++						idxBig = NextPatch(idxBig);
++						bNextBig = (idxBig < numPatches);
++						break;
++					}
++				}
++			} while (bNextBig);
++		}
++		// remove the merged patches, keeping the order of the others
++		FIndex numKept(0);
++		FOREACH(i, texturePatches) {
++			if (merged[i])
+ 				continue;
+-			// translate texture coordinates
+-			const TexCoord offset(texturePatchSmall.rect.tl()-texturePatchBig.rect.tl());
+-			for (const FIndex idxFace: texturePatchSmall.faces) {
+-				TexCoord* texcoords = faceTexcoords.data()+idxFace*3;
+-				for (int v=0; v<3; ++v)
+-					texcoords[v] += offset;
++			if (numKept != i) {
++				texturePatches[numKept].label = texturePatches[i].label;
++				texturePatches[numKept].rect = texturePatches[i].rect;
++				texturePatches[numKept].faces.Swap(texturePatches[i].faces);
+ 			}
+-			// join faces lists
+-			texturePatchBig.faces.JoinRemove(texturePatchSmall.faces);
+-			// remove the small patch
+-			texturePatches.RemoveAtMove(j--);
++			++numKept;
+ 		}
++		texturePatches.RemoveLast(numPatches-numKept);
+ 	}
+ 
+ 	// create texture
