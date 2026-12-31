@@ -209,6 +209,7 @@ ADMISSION_POLL_SECONDS = 5.0
 ADMISSION_WAIT_SECONDS = 12 * 60 * 60
 # Shorter than TimeoutStopSec in the service file, which ends in a forced kill.
 STOP_GRACE_SECONDS = 25.0
+PACKAGE_GONE = "The computer no longer has this scan's photos. Upload the scan again."
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -826,6 +827,46 @@ def get_scan_thumbnail(
             headers={"Cache-Control": "private, max-age=60", "Vary": "Accept"},
         )
     raise HTTPException(status_code=404, detail="No picture is available for this scan.")
+
+
+@app.post("/scans/{scan_id}/again", response_model=JobRecord)
+def scan_again(scan_id: str, background_tasks: BackgroundTasks) -> JobRecord:
+    """Make a new scan from the package of an ended one, without another upload."""
+    record = get_scan_status(scan_id)
+    if record.status not in ("validated", "complete", "failed"):
+        raise HTTPException(status_code=409, detail="This scan is still being processed.")
+    package = INCOMING_DIR / f"{scan_id}.zip"
+    if package.is_symlink() or not package.is_file():
+        raise HTTPException(status_code=404, detail=PACKAGE_GONE)
+    scene = _is_scene_scan(scan_id, record)
+    new_id = str(uuid.uuid4())
+    incoming_zip = INCOMING_DIR / f"{new_id}.zip"
+    jobs.create(new_id)
+    try:
+        # A second name for the same file takes no time or space, and deleting
+        # either scan leaves the other one its package.
+        os.link(package, incoming_zip, follow_symlinks=False)
+        queued = jobs.update(new_id, status="processing", stage="queued",
+                             message="Scan queued for processing.")
+    except OSError as error:
+        incoming_zip.unlink(missing_ok=True)
+        jobs.delete(new_id)
+        if isinstance(error, FileNotFoundError):
+            raise HTTPException(status_code=404, detail=PACKAGE_GONE) from error
+        raise HTTPException(status_code=500, detail=f"The scan could not be started again: {error}") from error
+    # The same choices as a new upload: the page's for an Object scan, the phone's for a Scene.
+    background_tasks.add_task(process_scan, new_id, incoming_zip, True, True,
+                              review_scope=scene, object_preset=None if scene else "preview")
+    return queued
+
+
+def _is_scene_scan(scan_id: str, record: JobRecord) -> bool:
+    try:
+        metadata = load_scan_metadata(_stored_scan_root(scan_id, record) / "metadata")
+    except (HTTPException, OSError, ValueError):
+        # Nothing readable was unpacked, so its new run will say what is wrong.
+        return False
+    return metadata.session.scan_mode == "scene_scan"
 
 
 @app.delete("/scans/{scan_id}")

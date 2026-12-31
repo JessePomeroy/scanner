@@ -129,7 +129,8 @@ peaked near 6 GiB (Fast) and 20 GiB (Detailed).
 
 - **"This scan did not finish"** shows the reason on the page. "Too few photos
   aligned" means the capture needs more overlap: move slower and keep the
-  object in every photo. The scan stays on the phone, so you can upload again.
+  object in every photo. After any other problem, **Try again** starts the scan
+  over without another upload.
 - **The box screen never appears.** The upload is still being checked, or the
   capture was saved in Scene mode.
 - **Nothing happens after the box.** Another job is running; this one starts
