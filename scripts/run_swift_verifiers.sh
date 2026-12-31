@@ -26,6 +26,8 @@ check verify_capture_mask_mapper \
   $app/CaptureMaskRasterizer.swift $app/CaptureMaskCoordinateMapper.swift
 check verify_mask_authoring_contract -warnings-as-errors -parse-as-library \
   $app/CaptureMaskRasterizer.swift
+check verify_capture_mask_editor -parse-as-library \
+  $app/CaptureMaskRasterizer.swift $app/CaptureMaskEditorView.swift
 check verify_reconstruction_job_client \
   $app/ReconstructionJobClient.swift $app/ReconstructionJobStore.swift
 check verify_scan_upload_client -warnings-as-errors \

@@ -28,13 +28,11 @@ struct CaptureMaskEditorView: View {
                 .stroke(.yellow, style: StrokeStyle(lineWidth: 3, lineJoin: .round))
                 .allowsHitTesting(false)
 
-                ForEach(Array(polygon.enumerated()), id: \.offset) { _, point in
-                    Circle()
-                        .fill(.yellow)
-                        .frame(width: 10, height: 10)
-                        .position(screenPoint(point, in: geometry.size))
-                        .allowsHitTesting(false)
-                }
+                // One shape for all the dots: a view for each one made every
+                // finger movement slower as the outline grew.
+                dotsPath(in: geometry.size)
+                .fill(.yellow)
+                .allowsHitTesting(false)
 
                 VStack(spacing: 12) {
                     HStack {
@@ -78,6 +76,8 @@ struct CaptureMaskEditorView: View {
     }
 
     private func appendPoint(_ point: CGPoint, in size: CGSize) {
+        // A longer outline would be accepted here, and the scan would then fail at its first photo.
+        guard polygon.count < CaptureMaskRasterizer.maximumPointCount else { return }
         guard size.width > 0, size.height > 0 else { return }
         let normalized = NormalizedMaskPoint(
             x: Double(min(max(point.x / size.width, 0), 1)),
@@ -102,6 +102,17 @@ struct CaptureMaskEditorView: View {
 
     private func screenPoint(_ point: NormalizedMaskPoint, in size: CGSize) -> CGPoint {
         CGPoint(x: CGFloat(point.x) * size.width, y: CGFloat(point.y) * size.height)
+    }
+
+    private func dotsPath(in size: CGSize) -> Path {
+        Path { path in
+            for point in polygon {
+                let center = screenPoint(point, in: size)
+                path.addEllipse(
+                    in: CGRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)
+                )
+            }
+        }
     }
 
     private func polygonPath(in size: CGSize) -> Path {
