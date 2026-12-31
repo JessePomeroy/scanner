@@ -28,6 +28,8 @@ OBJ_AXIS_CHOICES = (
 )
 DEFAULT_OBJ_FORWARD_AXIS = "NEGATIVE_Z"
 DEFAULT_OBJ_UP_AXIS = "Y"
+# Blender's own usual limit. Scan triangles are small, so few edges are sharper.
+GLB_CREASE_ANGLE = math.radians(30)
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class BlenderAssetOptions:
     decimate_ratio: float | None = None
     texture_dir: Path | None = None
     export_glb: Path | None = None
+    share_glb_vertices: bool = False
     origin: str = "geometry"
     set_units: str = "METRIC"
     cleanup_recipe: Path | None = None
@@ -97,6 +100,11 @@ def parse_blender_args(args: list[str]) -> BlenderAssetOptions:
     )
     parser.add_argument("--texture-dir", type=Path, default=None, help="Optional folder for relinking image textures.")
     parser.add_argument("--export-glb", type=Path, default=None, help="Optional GLB export path after saving .blend.")
+    parser.add_argument(
+        "--share-glb-vertices",
+        action="store_true",
+        help="Shade a flat mesh smoothly in the GLB, except at creases, so its triangles share corners.",
+    )
     parser.add_argument("--asset-style", choices=("standard", "retro"), default="standard")
     parser.add_argument("--triangle-budget", type=int, choices=(500, 1000, 2000), default=500)
     parser.add_argument("--texture-size", type=int, choices=(128, 256), default=256)
@@ -165,6 +173,7 @@ def parse_blender_args(args: list[str]) -> BlenderAssetOptions:
         decimate_ratio=parsed.decimate_ratio,
         texture_dir=parsed.texture_dir,
         export_glb=parsed.export_glb,
+        share_glb_vertices=parsed.share_glb_vertices,
         origin=parsed.origin,
         set_units=parsed.set_units.upper(),
         cleanup_recipe=parsed.cleanup_recipe,
@@ -247,6 +256,8 @@ def prepare_asset(options: BlenderAssetOptions) -> None:
     print('SCANNER_STAGE: Saving Blender file', flush=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(options.output_path))
     if options.export_glb is not None:
+        if options.share_glb_vertices:
+            share_flat_corners(retained_objects)
         if cleanup_recipe is not None:
             select_only(bpy, retained_objects)
             bpy.ops.export_scene.gltf(
@@ -261,6 +272,20 @@ def prepare_asset(options: BlenderAssetOptions) -> None:
         cleanup_evidence["glb_exported"] = options.export_glb is not None
         cleanup_evidence["glb_export_selection_only"] = options.export_glb is not None
         options.cleanup_report.write_text(json.dumps(cleanup_evidence, indent=2, sort_keys=True))
+
+
+def share_flat_corners(objects: list[Any]) -> None:
+    """Shade flat meshes smoothly, except at creases, for a GLB several times smaller.
+
+    A GLB vertex holds one normal, so flat faces cannot share corners: each
+    triangle stores its own three. Leaving the normals out would be smaller still,
+    but some game engines then light the model wrongly. Call after saving the
+    .blend, which stays flat.
+    """
+    for obj in objects:
+        if obj.type == "MESH" and obj.data.normals_domain == "FACE":
+            obj.data.shade_smooth()
+            obj.data.set_sharp_from_angle(angle=GLB_CREASE_ANGLE)
 
 
 def load_cleanup_recipe(path: Path) -> MeshCleanupRecipe:

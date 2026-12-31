@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,17 +53,22 @@ from pathlib import Path
 args = sys.argv[sys.argv.index("--") + 1:]
 script = Path(sys.argv[sys.argv.index("--python") + 1]).name
 mode = Path(__file__).with_suffix(".mode").read_text().strip()
+shared = "--share-glb-vertices" in args or "--match-surface" in args
 if script == "prepare_scan_asset.py":
     assert Path(args[0]).is_file(), "private source copy missing"
-    if mode == "prepare-fails":
+    if mode == "prepare-fails" or (shared and mode == "shared-prepare-fails"):
         sys.exit(3)
     Path(args[1]).write_bytes(b"BLENDER")
-    Path(args[args.index("--export-glb") + 1]).write_bytes(b"glTF")
+    Path(args[args.index("--export-glb") + 1]).write_bytes(b"glTF shared" if shared else b"glTF")
 else:
     blend, glb, preview, report = map(Path, args[:4])
     view = json.loads(Path(args[args.index("--view") + 1]).read_text()) if "--view" in args else None
+    assert not preview.exists() and not report.exists(), "files left by an earlier attempt"
     preview.write_bytes(b"PNG")
-    report.write_text(json.dumps({"status": "failed" if mode == "verify-fails" else "passed", "view": view}))
+    if shared and mode == "shared-verify-fails":
+        sys.exit(1)
+    failed = mode == "verify-fails" or (shared and mode == "shared-check-fails")
+    report.write_text(json.dumps({"status": "failed" if failed else "passed", "view": view}))
 """
 
 
@@ -102,6 +110,43 @@ class CameraViewTests(unittest.TestCase):
                 self.write(*rows)
                 self.assertIsNone(read_camera_view(self.path, "a.jpg"))
         self.assertIsNone(read_camera_view(self.root / "missing.txt", "a.jpg"))
+
+    def binary_model(self, *photos):
+        """A COLMAP images.bin holding (name, seven pose numbers, 2D point count) per photo."""
+        sparse = self.root / "sparse"
+        sparse.mkdir(exist_ok=True)
+        data = struct.pack("<Q", len(photos))
+        for number, (name, pose, points) in enumerate(photos, 1):
+            data += struct.pack("<i7di", number, *pose, 1) + name.encode() + b"\0"
+            data += struct.pack("<Q", points) + bytes(24 * points)
+        (sparse / "images.bin").write_bytes(data)
+        return sparse
+
+    def test_boxed_photo_is_read_from_the_model_without_starting_colmap(self):
+        pose = (0.5, 0.5, 0.1, -0.7, 1.25, -2.0, 3.0)
+        sparse = self.binary_model(("a.jpg", (1, 0, 0, 0, 9, 9, 9), 3), ("b.jpg", pose, 0))
+        self.write("1 1 0 0 0 9 9 9 1 a.jpg", "", f"2 {' '.join(map(repr, pose))} 1 b.jpg", "")
+        with patch("app.model_delivery.subprocess.run", side_effect=AssertionError("COLMAP started")):
+            view = export_camera_view("colmap", sparse, self.root / "text", "b.jpg")
+        self.assertEqual(view, read_camera_view(self.path, "b.jpg"))
+        self.assertFalse((self.root / "text").exists())
+
+    def test_colmap_is_asked_when_the_model_file_does_not_give_the_boxed_photo(self):
+        def exported(command, **kwargs):
+            (Path(command[command.index("--output_path") + 1]) / "images.txt").write_text("1 1 0 0 0 4 0 0 1 a.jpg\n\n")
+            return SimpleNamespace(returncode=0)
+
+        good = self.binary_model(("a.jpg", (1, 0, 0, 0, 9, 9, 9), 3), ("b.jpg", (1, 0, 0, 0, 1, 1, 1), 1))
+        whole = (good / "images.bin").read_bytes()
+        nan = float("nan")
+        cases = {"photo not aligned": ("z.jpg", whole), "cut short": ("b.jpg", whole[:120]), "empty": ("b.jpg", b""),
+                 "wrong layout": ("b.jpg", struct.pack("<Q", 5) + b"\xff" * 400),
+                 "bad numbers": ("n.jpg", self.binary_model(("n.jpg", (nan, 0, 0, 0, 1, 1, 1), 0)).joinpath("images.bin").read_bytes())}
+        for number, (name, (preferred, data)) in enumerate(cases.items()):
+            with self.subTest(name), patch("app.model_delivery.subprocess.run", side_effect=exported):
+                (good / "images.bin").write_bytes(data)
+                view = export_camera_view("colmap", good, self.root / f"text-{number}", preferred)
+                self.assertEqual(view["location"], [-4.0, 0.0, 0.0])
 
     def test_camera_export_failure_is_only_a_missing_view(self):
         failed = SimpleNamespace(returncode=1)
@@ -150,6 +195,43 @@ class ModelDeliveryTests(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in self.mesh.parent.iterdir()}, before)
         self.assertEqual(list((self.root / "exports/model").glob(".source-*")), [])
 
+    def test_smaller_glb_is_checked_against_the_blend_and_delivered(self):
+        outputs = self.export()
+        self.assertEqual(Path(outputs["model_glb"]).read_bytes(), b"glTF shared")
+        state = json.loads(Path(outputs["model_export_report"]).read_text())
+        self.assertNotIn("shared_vertices_error", state)
+        self.assertEqual(["--share-glb-vertices" in state["commands"][0]["argv"],
+                          "--match-surface" in state["commands"][1]["argv"]], [True, True])
+
+    def test_any_problem_with_the_smaller_glb_delivers_the_ordinary_one(self):
+        for mode, stages in (("shared-prepare-fails", ["prepare", "prepare", "verify"]),
+                             ("shared-verify-fails", ["prepare", "verify", "prepare", "verify"]),
+                             ("shared-check-fails", ["prepare", "verify", "prepare", "verify"])):
+            with self.subTest(mode=mode):
+                shutil.rmtree(self.root / "exports", ignore_errors=True)
+                self.mode.write_text(mode)
+                outputs = self.export()
+                self.assertEqual(Path(outputs["model_glb"]).read_bytes(), b"glTF")
+                state = json.loads(Path(outputs["model_export_report"]).read_text())
+                self.assertEqual((state["state"], [item["stage"] for item in state["commands"]]), ("succeeded", stages))
+                self.assertTrue(state["shared_vertices_error"])
+                for command in state["commands"][-2:]:
+                    self.assertFalse({"--share-glb-vertices", "--match-surface"} & set(command["argv"]))
+                self.assertTrue((self.root / "exports/model/prepare.log").is_file())
+                self.assertTrue((self.root / "exports/model/prepare-separate.log").is_file())
+
+    def test_surface_check_rejects_a_glb_that_lost_or_moved_anything(self):
+        spec = importlib.util.spec_from_file_location("model_preview", ROOT / "scripts/blender/model_preview.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        blend = np.random.default_rng(1).random((4, 15), dtype=np.float32)
+        module.check_same_surface(blend + 3e-8, blend)
+        moved = blend.copy()
+        moved[2, 4] += 1e-3
+        for name, glb in (("lost triangle", blend[:3]), ("moved corner", moved), ("not a number", blend * np.nan)):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "differ from the Blender file"):
+                module.check_same_surface(glb, blend)
+
     def test_failed_blender_step_keeps_evidence_and_returns_nothing(self):
         for mode, message in (("prepare-fails", "prepare failed"), ("verify-fails", "reopening")):
             with self.subTest(mode=mode):
@@ -187,6 +269,34 @@ class ModelDeliveryTests(unittest.TestCase):
             self.assertEqual((preview.size, preview.mode), ((768, 768), "RGBA"))
             self.assertGreater(preview.getchannel("A").getextrema()[1], 0)
         self.assertEqual(Path(outputs["model_glb"]).read_bytes()[:4], b"glTF")
+
+    @unittest.skipUnless(os.environ.get("SCANNER_TEST_NATIVE_MODEL") == "1" and shutil.which("blender"),
+                         "set SCANNER_TEST_NATIVE_MODEL=1 with Blender installed")
+    def test_native_glb_shares_corners_of_a_flat_mesh_and_leaves_the_blend_flat(self):
+        # A strip of six triangles, gently bent and then folded sharply. Two textures
+        # alternate in the file, which a GLB regroups.
+        header = "mtllib scene_textured.mtl\n" + "".join(
+            f"v {i // 2} {i % 2} {(0, 0, 0.1, 3)[i // 2]}\n" for i in range(8))
+        header += "".join(f"vt {i / 8} {i % 2}\n" for i in range(8))
+        faces = "".join(
+            f"usemtl {'surface' if i > 2 else 'other'}\nf " + " ".join(f"{i + j}/{i + j}" for j in ((1, 3, 2) if i % 2 else (1, 2, 3))) + "\n"
+            for i in (0, 3, 1, 4, 2, 5))
+        Image.new("RGB", (8, 8), (20, 120, 200)).save(self.mesh.parent / "other.jpg")
+        with (self.mesh.parent / "scene_textured.mtl").open("a") as mtl:
+            mtl.write("newmtl other\nmap_Kd other.jpg\n")
+        self.mesh.write_text(header + faces)
+        outputs = export_blender_model(self.mesh, self.root / "exports/strip")
+        self.assertNotIn("shared_vertices_error", json.loads(Path(outputs["model_export_report"]).read_text()))
+        data = Path(outputs["model_glb"]).read_bytes()
+        gltf = json.loads(data[20:20 + struct.unpack_from("<I", data, 12)[0]])
+        primitives = gltf["meshes"][0]["primitives"]
+        self.assertEqual([gltf["accessors"][item["indices"]]["count"] for item in primitives], [9, 9])
+        self.assertTrue(all("NORMAL" in item["attributes"] for item in primitives))
+        self.assertLess(sum(gltf["accessors"][item["attributes"]["POSITION"]]["count"] for item in primitives), 18)
+        probe = ("import bpy; mesh = next(o for o in bpy.data.objects if o.type == 'MESH').data; "
+                 "assert mesh.normals_domain == 'FACE', mesh.normals_domain")
+        subprocess.run(["blender", "--background", "--factory-startup", outputs["model_blend"],
+                        "--python-exit-code", "1", "--python-expr", probe], check=True, capture_output=True)
 
 
 class ModelLibraryTests(unittest.TestCase):
