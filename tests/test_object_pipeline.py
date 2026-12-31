@@ -211,7 +211,10 @@ class ObjectPipelineInputTests(unittest.TestCase):
         self.assertEqual(steps["density_budget"]["point_count"],300000)
         self.assertTrue(steps["density_budget"]["warning"])
         self.assertEqual(steps["automatic_object"]["state"],"succeeded")
-        self.assertEqual(steps["automatic_object"]["commands"][-1]["phase"],"TextureMesh")
+        texturing = steps["automatic_object"]["commands"][-1]
+        self.assertEqual(texturing["phase"],"TextureMesh")
+        # Only Scene scans use the faster way to fill the texture pages.
+        self.assertEqual(texturing["argv"][texturing["argv"].index("--patch-packing-heuristic")+1], "3")
         # Only the mapper is told to keep its math libraries to one thread, and the report says so.
         mapping = environments.pop("mapping")
         self.assertEqual({**os.environ, **MAPPING_ENVIRONMENT}, mapping)

@@ -54,6 +54,9 @@ class OpenMVSConfig:
     point_cloud_source: OpenMVSPointCloudSource = "openmvs_densify"
     fused_with_masks: bool = False
     texture: TextureSettings = TextureSettings()
+    # How TextureMesh places the pieces of photos on the texture pages. A Scene has 100,000
+    # or more. OpenMVS's own choice, 3, needs minutes for them; 100 fills the pages as well.
+    patch_packing: int = 100
 
     def __post_init__(self) -> None:
         if self.point_cloud_source not in {"openmvs_densify", "colmap_fused"}:
@@ -122,6 +125,7 @@ class OpenMVSConfig:
             "mask_path": str(self.mask_path.resolve()) if self.mask_path is not None else None,
             "mask_ignore_label": self.mask_ignore_label if self.mask_path is not None else None,
             "texture_use_masks": self.texture_use_masks,
+            "patch_packing": self.patch_packing,
             "region_path": str(self.region_path.resolve()) if self.region_path is not None else None,
             "region_method": "openmvs_oriented_box" if self.region_path is not None else None,
             "include_refine": self.include_refine,
@@ -286,6 +290,8 @@ def build_openmvs_commands(scan_dir: Path, config: OpenMVSConfig | None = None) 
         "--export-type",
         "obj",
         *config.texture.arguments(),
+        "--patch-packing-heuristic",
+        str(config.patch_packing),
     ]
     if config.texture_use_masks:
         texture.extend(["--ignore-mask-label", str(config.mask_ignore_label)])

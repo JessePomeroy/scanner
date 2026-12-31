@@ -388,6 +388,7 @@ def reconstruct_object(
     config = OpenMVSConfig(scope_mode="auto_roi", resolution_level=0,
         max_resolution=preset.dense_max_resolution, number_views=4, number_views_fuse=2,
         mask_path=root/"dense/masks", texture_use_masks=True,
+        patch_packing=3,  # An Object has too few pieces to gain from the faster choice.
         point_warning_limit=preset.point_warning_limit, point_hard_limit=preset.point_hard_limit)
     validate_openmvs_config_masks(root, config)
     for command in build_openmvs_commands(root, config):

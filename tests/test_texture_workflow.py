@@ -24,6 +24,13 @@ class TexturePolicyTests(unittest.TestCase):
             command = build_openmvs_commands(Path('/tmp/fixture'), config)[-1]
             self.assert_safe_texture(command)
 
+    def test_scene_uses_the_fast_way_to_fill_texture_pages(self):
+        for config in (OpenMVSConfig(), OpenMVSConfig(point_cloud_source='colmap_fused', scope_mode='unbounded')):
+            command = build_openmvs_commands(Path('/tmp/fixture'), config)[-1]
+            self.assertEqual(command[0], 'TextureMesh')
+            self.assertEqual(command[command.index('--patch-packing-heuristic') + 1], '100')
+            self.assertEqual(config.report_settings()['patch_packing'], 100)
+
     def test_desktop_retry_uses_the_same_texture_policy(self):
         self.assert_safe_texture(resume.command(Path('/tmp/source'), Path('/tmp/output')))
 
