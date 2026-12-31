@@ -15,7 +15,7 @@ from typing import Protocol
 import uuid
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
 from app.mask_authoring import (
     MaskAuthoringFrame,
@@ -378,6 +378,13 @@ def _widen(mask: np.ndarray, pixels: int) -> np.ndarray:
     return mask
 
 
+def _outline(mask: Image.Image) -> Image.Image:
+    """Mark every pixel within three rows and columns of a change in the mask."""
+    values = np.asarray(mask)
+    boundary = _widen(values, 3) - (255 - _widen(255 - values, 3))
+    return Image.fromarray(np.ascontiguousarray(boundary))
+
+
 def _write_mask(
     path: Path,
     regions: tuple[MaskAuthoringRegion, ...],
@@ -427,10 +434,7 @@ def _write_review_preview(source_path: Path, mask_path: Path, output_path: Path)
 
     excluded = Image.blend(source, Image.new("RGB", source.size, (150, 20, 20)), 0.62)
     preview = Image.composite(source, excluded, mask)
-    outer = mask.filter(ImageFilter.MaxFilter(7))
-    inner = mask.filter(ImageFilter.MinFilter(7))
-    boundary = ImageChops.difference(outer, inner)
-    preview.paste((0, 230, 255), mask=boundary)
+    preview.paste((0, 230, 255), mask=_outline(mask))
     preview.save(output_path, format="PNG", optimize=False)
 
 
