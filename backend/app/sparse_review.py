@@ -14,6 +14,7 @@ import tempfile
 from typing import Any
 
 from app.colmap_text import write_text_model
+from app.heavy_work import native_kwargs
 from app.openmvs_runner import OpenMVSScopeMode
 from app.mask_profiles import MaskProfileName
 
@@ -308,4 +309,5 @@ def _export_colmap_model(source: Path, output: Path, executable: str) -> None:
             "TXT",
         ],
         check=True,
+        **native_kwargs(),
     )

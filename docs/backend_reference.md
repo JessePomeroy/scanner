@@ -315,9 +315,13 @@ public internet or an untrusted network.
 Updated API, reconstruction CLI, and desktop workers share one fail-fast
 heavy-job admission lock per OS user. One-box Object jobs wait for it and start
 by themselves, in the order their boxes were submitted, including after a
-backend restart. Any number can wait: each has its own thread, so the API keeps
-answering. Stopping the backend ends the running job, which is then recorded as
-failed, and leaves the waiting ones queued for the next start. In the older
+backend restart or a clock change. Any number can wait: each has its own thread,
+so the API keeps answering. When several backends share the lock, their front
+jobs take turns. Stopping the backend ends the running job and its native tool;
+the job is recorded as failed and the waiting ones stay queued for the next
+start. A backend that was killed ends, at its next start, a tool it left running.
+It recognises its own by the inherited lock, never by name; anyone else's is
+waited for. A second backend on the same scans folder refuses to start. In the older
 review flow a busy initial reconstruction fails with a clear message, and a busy
 reviewed continuation stays at its checkpoint for manual retry. Native workers
 inherit the lock so a surviving child still excludes competing jobs if its
