@@ -303,7 +303,8 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
         if masks:
             self.add_masks()
 
-        def colmap(root, config, *, include_dense, after_undistort=None):
+        def colmap(root, config, *, include_dense, record, after_undistort=None):
+            record("camera_steps", {"method": "quick"})
             return colmap_runner.run_colmap_dense_pipeline(root, config, after_undistort=after_undistort)
 
         self.jobs.update("scan-1", status="processing", stage="queued", message="")
@@ -429,6 +430,7 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
         self.assertNotIn("patch_match_stereo", self.tools.ran)
         self.assertEqual(self.cloud(record, "colmap_output"), "scene_dense.ply")
         self.assertEqual(self.steps["colmap"]["dense_stereo"], False)
+        self.assertEqual(self.steps["camera_steps"]["method"], "quick")
 
     def test_scan_without_openmvs_still_gets_colmap_dense_cloud(self):
         record = self.process(run_openmvs=False, masks=True)

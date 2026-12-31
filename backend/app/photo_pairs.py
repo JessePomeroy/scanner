@@ -34,7 +34,10 @@ _PAIR_ID_BASE = 2147483647  # COLMAP numbers a pair as first image ID * this + s
 Pairs = list[tuple[str, str]]
 
 
-def match_photos(scan_dir: Path, every_pair: list[str], execute: Callable[[str, list[str]], None]) -> dict[str, object]:
+def match_photos(
+    scan_dir: Path, every_pair: list[str], execute: Callable[[str, list[str]], None], *,
+    candidates: int = MAXIMUM_CANDIDATES, pair_lists: Path | None = None,
+) -> dict[str, object]:
     """Match the likely pairs, or every pair when the phone's positions cannot be relied on.
 
     COLMAP skips pairs that its database already holds, so running ``every_pair``
@@ -43,14 +46,14 @@ def match_photos(scan_dir: Path, every_pair: list[str], execute: Callable[[str, 
     database = scan_dir / "database.db"
 
     def match(phase: str, pairs: Pairs) -> None:
-        pair_list = scan_dir / "object_logs" / f"{phase}-pairs.txt"
+        pair_list = (pair_lists or scan_dir / "object_logs") / f"{phase}-pairs.txt"
         pair_list.write_text("".join(f"{first} {second}\n" for first, second in pairs), encoding="utf-8")
         execute(phase, [every_pair[0], "matches_importer", *every_pair[2:],
                         "--match_type", "pairs", "--match_list_path", str(pair_list)])
 
     try:
         names = sorted(name for name, in _read(database, "SELECT name FROM images"))
-        pairs = likely_pairs(scan_dir, names)
+        pairs = likely_pairs(scan_dir, names, candidates)
         match("matching-nearby", pairs)
         loose = loosely_matched_photos(database)
         if len(loose) > len(names) * MAXIMUM_LOOSE_SHARE:
@@ -67,7 +70,7 @@ def match_photos(scan_dir: Path, every_pair: list[str], execute: Callable[[str, 
             "every_pair_count": len(names) * (len(names) - 1) // 2, "loose_photos": sorted(loose)}
 
 
-def likely_pairs(scan_dir: Path, names: list[str]) -> Pairs:
+def likely_pairs(scan_dir: Path, names: list[str], candidates: int = MAXIMUM_CANDIDATES) -> Pairs:
     """Pairs of photos facing a similar way from nearby, by where the phone says they were taken.
 
     Raises ``PhonePositionsError`` when every pair should be matched instead.
@@ -99,7 +102,7 @@ def likely_pairs(scan_dir: Path, names: list[str]) -> Pairs:
     ranks = unlikeness.argsort(axis=1, kind="stable").argsort(axis=1, kind="stable")
     # A photo without a position could show anything, so it stays paired with every other photo.
     chosen = np.ones((count, count), dtype=bool)
-    chosen[np.ix_(placed, placed)] = (ranks < MAXIMUM_CANDIDATES) & np.isfinite(unlikeness)
+    chosen[np.ix_(placed, placed)] = (ranks < candidates) & np.isfinite(unlikeness)
     order = np.arange(count)
     chosen |= np.abs(order[:, None] - order) <= NEIGHBORS_IN_ORDER
     first, second = np.nonzero(np.triu(chosen | chosen.T, 1))

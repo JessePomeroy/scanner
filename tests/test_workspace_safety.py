@@ -209,7 +209,7 @@ class WorkspaceSafetyTests(unittest.TestCase):
             scan = write_scan(root / "input")
             workspace = root / "retained"
 
-            def reconstruct(scan_root, config, *, include_dense):
+            def reconstruct(scan_root, config, *, include_dense, record):
                 output = scan_root / "result.ply"
                 output.write_text("reconstructed output")
                 return output

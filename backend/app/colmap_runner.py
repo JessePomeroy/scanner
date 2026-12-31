@@ -5,15 +5,22 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import json
+import math
+import os
 from pathlib import Path
+import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
 import tempfile
+from time import perf_counter
 from typing import Callable, NotRequired, TypedDict
 
 from PIL import Image
 
+from app.camera_alignment import align_cameras
+from app.photo_pairs import match_photos
 from app.scan_validator import SUPPORTED_IMAGE_SUFFIXES
 from app.heavy_work import guarded, native_kwargs
 
@@ -22,6 +29,21 @@ SMALL_COPIES_PREFIX = ".feature-photos."
 _EXIF_IFD, _FOCAL_PLANE_X_RESOLUTION = 0x8769, 0xA20E
 _MAX_EXIF_BYTES = 65533  # One JPEG segment, the most Pillow can write back.
 _SIMPLE_RADIAL = 2  # COLMAP's default camera model: focal, center x, center y, distortion.
+
+# The mapper splits its own work over four threads. Left alone, the math libraries
+# under it also start one thread per CPU core for thousands of tiny matrices, which
+# is slower than one thread and gives the same camera positions.
+MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+# Refine all cameras together each time the model doubles, not after every 10% of
+# growth (COLMAP's default of 1.1). They are always refined once more at the end.
+MAPPING_REFINE_GROWTH = 2.0
+# An Object scan's 4,096 details per photo leave a Scene with a quarter fewer 3D points
+# than before, so keep COLMAP's own limit. Matching so many is slow, but 20 likely
+# partners per photo place the cameras about as well as comparing every pair.
+_SCENE_FEATURES_PER_PHOTO = 8192
+_SCENE_MATCHING_CANDIDATES = 20
+
+RecordStep = Callable[[str, dict[str, object]], object]
 
 
 @dataclass(frozen=True)
@@ -51,9 +73,9 @@ class ColmapIntakeReport(TypedDict):
     unregistered_image_count: NotRequired[int]
 
 
-def run_command(command: list[str], cwd: Path | None = None) -> None:
+def run_command(command: list[str], cwd: Path | None = None, **options: object) -> None:
     """Run a reconstruction command and fail on non-zero exit."""
-    subprocess.run(command, cwd=cwd, check=True, **native_kwargs())
+    subprocess.run(command, cwd=cwd, check=True, **options, **native_kwargs())
 
 
 def build_colmap_commands(scan_dir: Path, config: ColmapConfig | None = None) -> list[list[str]]:
@@ -186,11 +208,18 @@ def prepare_colmap_output_directories(
 
 
 @guarded('COLMAP sparse reconstruction')
-def run_colmap_sparse_pipeline(scan_dir: Path, config: ColmapConfig | None = None) -> Path:
-    """Run feature extraction, matching, and sparse mapping."""
+def run_colmap_sparse_pipeline(
+    scan_dir: Path, config: ColmapConfig | None = None, *, record: RecordStep = lambda name, values: None,
+) -> Path:
+    """Run feature extraction, matching, and sparse mapping.
+
+    The quick steps come first. If they fail, COLMAP's own run as if nothing had happened.
+    """
     scan_dir = scan_dir.resolve()
     config = config or ColmapConfig()
     prepare_colmap_output_directories(scan_dir, include_dense=False)
+    if _run_quick_sparse_steps(scan_dir, config, record):
+        return scan_dir / "sparse" / "0"
 
     commands, groups = prepare_colmap_sparse_execution(scan_dir, config)
     for command in commands[:-2]:
@@ -201,6 +230,94 @@ def run_colmap_sparse_pipeline(scan_dir: Path, config: ColmapConfig | None = Non
     promote_largest_sparse_model(scan_dir)
     record_colmap_intake(scan_dir, groups, config, include_registration=True)
     return scan_dir / "sparse" / "0"
+
+
+def _run_quick_sparse_steps(scan_dir: Path, config: ColmapConfig, record: RecordStep) -> bool:
+    """Try to make ``sparse/0`` the way Object scans do; False leaves a workspace to start over in."""
+    started = perf_counter()
+    report: dict[str, object] = {"method": "quick"}
+    stop: subprocess.CalledProcessError | None = None
+
+    def execute(phase: str, command: list[str], *,
+                environment: dict[str, str] | None = None, limit_seconds: float | None = None) -> None:
+        nonlocal stop
+        # A stop signal reaches COLMAP too. Trying another way would hold up the stop.
+        if stop is not None:
+            raise RuntimeError("COLMAP was stopped")
+        try:
+            run_command(command, timeout=limit_seconds, env={**os.environ, **environment} if environment else None)
+        except subprocess.CalledProcessError as error:
+            if error.returncode in (-signal.SIGTERM, -signal.SIGINT):
+                stop = error
+            raise RuntimeError(f"{phase} failed with exit code {error.returncode}") from error
+
+    sparse = scan_dir / "sparse"
+    if config.feature_mask_path is not None:
+        reason = "small photo copies do not support feature masks"
+    elif (scan_dir / "database.db").exists() or any(sparse.iterdir()):
+        reason = "the scan already has COLMAP results"
+    else:
+        try:
+            _find_cameras_quickly(scan_dir, config, execute, report)
+            record("camera_steps", {**report, "elapsed_seconds": perf_counter() - started})
+            return True
+        except Exception as error:
+            if stop is not None:
+                raise stop
+            reason = str(error) or repr(error)
+        for suffix in ("", "-wal", "-shm"):
+            (scan_dir / f"database.db{suffix}").unlink(missing_ok=True)
+        shutil.rmtree(sparse)
+        prepare_colmap_output_directories(scan_dir, include_dense=False)
+    record("camera_steps", {**report, "method": "colmap_defaults", "quick_steps_not_used": reason,
+                            "quick_steps_seconds": perf_counter() - started})
+    return False
+
+
+def _find_cameras_quickly(
+    scan_dir: Path, config: ColmapConfig, execute: Callable[..., None], report: dict[str, object],
+) -> None:
+    # COLMAP's own size of 3200 pixels takes about 6 GB of graphics memory, more than
+    # a desktop in use may leave free. It then skips photos, which ends the scan.
+    with tempfile.TemporaryDirectory(dir=scan_dir, prefix=SMALL_COPIES_PREFIX) as small_copies:
+        (*features, matcher, mapper), groups = prepare_colmap_sparse_execution(
+            scan_dir, config, reduced_photos=Path(small_copies), threads=4)
+        for command in features:
+            execute("features", command + [
+                "--FeatureExtraction.num_threads", "4", "--FeatureExtraction.max_image_size", str(FEATURE_IMAGE_MAX_SIZE),
+                "--SiftExtraction.max_num_features", str(_SCENE_FEATURES_PER_PHOTO)])
+    restore_colmap_photo_pixels(scan_dir, groups)
+    photo_count = record_colmap_intake(scan_dir, groups, config)["input_image_count"]
+
+    report["photo_matching"] = matching = match_photos(
+        scan_dir, matcher, execute, candidates=_SCENE_MATCHING_CANDIDATES, pair_lists=scan_dir / "metadata")
+    if matching["matched"] == "likely_pairs":
+        # Also match photos taken one after another, in case the phone was wrong about its place.
+        execute("matching", matcher)
+    else:
+        matching["matched"] = config.matcher
+
+    def execute_mapping(phase: str, command: list[str], **options: object) -> None:
+        execute(phase, command, environment=MAPPING_ENVIRONMENT, **options)
+
+    def aligned_photos() -> int:
+        return record_colmap_intake(scan_dir, groups, config, include_registration=True)["registered_image_count"]
+
+    report["camera_alignment"] = alignment = {}
+    minimum_photos = max(3, math.ceil(photo_count * .8))
+    align_cameras(
+        scan_dir, mapper + ["--Mapper.num_threads", "4", "--Mapper.multiple_models", "0"],
+        ["--Mapper.ba_global_frames_ratio", str(MAPPING_REFINE_GROWTH),
+         "--Mapper.ba_global_points_ratio", str(MAPPING_REFINE_GROWTH)],
+        execute_mapping, minimum_photos=minimum_photos, aligned_photos=aligned_photos, record=alignment.update)
+    aligned = aligned_photos()
+    if aligned < minimum_photos:
+        raise RuntimeError(f"only {aligned} of {photo_count} photos aligned")
+    if alignment["method"] == "phone_positions":
+        # That way leaves every point black, and the region editor shows the points.
+        model = str(scan_dir / "sparse" / "0")
+        execute("colors", [config.executable, "color_extractor", "--image_path", str(scan_dir / "images"),
+                           "--input_path", model, "--output_path", model])
 
 
 def prepare_colmap_sparse_execution(
@@ -595,9 +712,10 @@ def run_colmap_pipeline(
     *,
     include_dense: bool = True,
     after_undistort: Callable[[], None] | None = None,
+    record: RecordStep = lambda name, values: None,
 ) -> Path:
     """Run COLMAP and return the most complete output path produced."""
-    run_colmap_sparse_pipeline(scan_dir, config)
+    run_colmap_sparse_pipeline(scan_dir, config, record=record)
 
     if include_dense:
         return run_colmap_dense_pipeline(

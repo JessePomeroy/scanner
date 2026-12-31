@@ -1432,6 +1432,7 @@ def _process_scan(
                 if run_dense and not review_scope and dense_mask_path is not None
                 else None
             ),
+            record=package.record_processing_step,
         )
         package.record_processing_step(
             "colmap",
@@ -1665,6 +1666,7 @@ def _resume_masked_alignment(scan_id: str) -> None:
             scan_root,
             colmap_config,
             include_dense=False,
+            record=package.record_processing_step,
         )
         package.record_processing_step(
             "colmap",
