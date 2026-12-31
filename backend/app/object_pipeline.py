@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import partial
 import math
 import os
 from pathlib import Path
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
 from time import perf_counter
 from typing import Callable, Literal
 
+from app.camera_alignment import align_cameras
 from app.colmap_runner import (
-    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, build_colmap_dense_commands, prepare_colmap_output_directories,
-    prepare_colmap_sparse_execution, record_colmap_intake, restore_colmap_photo_pixels,
+    ColmapConfig, FEATURE_IMAGE_MAX_SIZE, SMALL_COPIES_PREFIX, build_colmap_dense_commands,
+    prepare_colmap_output_directories, prepare_colmap_sparse_execution,
+    record_colmap_intake, restore_colmap_photo_pixels,
 )
 from app.heavy_work import guarded, native_kwargs
 from app.mask_authoring import load_mask_authoring_plan, single_box_selection
@@ -27,6 +32,8 @@ from app.mask_undistorter import convert_capture_mask_set
 from app.openmvs_runner import (
     OpenMVSConfig, build_openmvs_commands, inspect_openmvs_dense_cloud, validate_openmvs_config_masks,
 )
+from app.photo_pairs import match_photos
+from app.photo_undistorter import CANNOT_SAVE, missing_photos, write_photo_lists
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import PreparedScanPackage, validate_and_report_scan
 from app.texture_quality import write_texture_report
@@ -52,6 +59,9 @@ OBJECT_PRESETS: dict[ObjectPresetName, ObjectPreset] = {
 }
 
 
+# The most a photo's features can take up in COLMAP's database, with a little to spare.
+FEATURE_BYTES_PER_PHOTO = 1_500_000
+
 # The mapper splits its own work over four threads. Left alone, the math libraries
 # under it also start one thread per CPU core for thousands of tiny matrices, which
 # is slower than one thread and gives the same camera positions.
@@ -62,6 +72,8 @@ MAPPING_REFINE_GROWTH = 2.0
 # Building the surface mostly weighs millions of independent sight lines, so more
 # threads finish it sooner. The mesh came out byte-identical with 4, 8 and 12.
 SURFACE_THREADS = 8
+# If fewer photos than this align after matching only the likely pairs, match every pair and try again.
+LIKELY_PAIRS_MINIMUM_ALIGNED = 0.95
 
 # Plain-language progress shown to the person waiting. Native phases map onto
 # these steps so the count stays fixed whatever the capture's photo sizes are.
@@ -77,10 +89,14 @@ OBJECT_STEPS = (
     "Making Blender files",
 )
 _PHASE_STEPS = {
-    "features": 2, "matching": 3, "mapping": 4, "undistortion": 5, "mask-camera-export": 5,
+    "features": 2, "matching": 3, "mapping": 4, "mapping-retry": 4, "mapping-phone-points": 4,
+    "mapping-phone-cameras": 4, "mapping-phone-new-points": 4, "mapping-phone-refine": 4,
+    "undistortion": 5, "mask-camera-export": 5,
     "undistortion-cameras": 5, "undistortion-colmap": 5,
     "InterfaceCOLMAP": 5, "DensifyPointCloud": 6, "ReconstructMesh": 7, "RefineMesh": 7,
     "TextureMesh": 8,
+    # The last one happens while working out camera positions, and the count never moves backwards.
+    "matching-nearby": 3, "matching-loose": 3, "matching-rest": 4,
 }
 
 
@@ -147,11 +163,19 @@ def reconstruct_object(
         "camera_alignment":"scene_geometry", "memory_limit":"configured by service, not this Python function",
     }
 
+    def stopped() -> bool:
+        return bool(commands) and commands[-1].get("returncode") in (-signal.SIGTERM, -signal.SIGINT)
+
     def execute(phase: str, command: list[str], cwd: Path = root,
-                environment: dict[str, str] | None = None) -> None:
+                environment: dict[str, str] | None = None, limit_seconds: float | None = None) -> None:
         remaining = deadline-perf_counter()
         if remaining <= 0:
             raise TimeoutError("Object reconstruction exceeded its time limit")
+        # A stop signal reaches the native tools too. Trying another way would hold up the stop.
+        if stopped():
+            raise RuntimeError("Object reconstruction was stopped")
+        if limit_seconds is not None:
+            remaining = min(remaining, limit_seconds)
         step = _PHASE_STEPS.get("features" if phase.startswith("features-") else Path(phase).name)
         notify(step_message(step) if step is not None else f"Object reconstruction: {phase}.")
         record: dict[str, object] = {"phase":phase, "argv":command, "state":"running"}
@@ -177,31 +201,92 @@ def reconstruct_object(
 
     colmap = ColmapConfig(matcher="exhaustive_matcher", use_gpu=True)
     prepare_colmap_output_directories(root)
-    notify(step_message(2))
-    photos_started = perf_counter()
-    with tempfile.TemporaryDirectory(dir=root, prefix=".feature-photos.") as reduced:
-        try:
-            sparse, groups = prepare_colmap_sparse_execution(
-                root, colmap, reduced_photos=Path(reduced), threads=4, timeout_seconds=deadline-perf_counter())
-        except TimeoutError as error:
-            raise TimeoutError("Object photo preparation exceeded the reconstruction time limit") from error
-        package.record_processing_step("photo_preparation", {"elapsed_seconds":perf_counter()-photos_started})
+
+    def find_features(small_copies: Path | None = None) -> tuple[list[list[str]], dict[str, list[str]]]:
+        """Check the photos and store their features and cameras in original pixels."""
+        notify(step_message(2))
+        phase, options = "features-full-size", {}
+        if small_copies is not None:
+            phase = "features"
+            options = {"reduced_photos":small_copies, "threads":4, "timeout_seconds":deadline-perf_counter()}
+        photos_started = perf_counter()
+        sparse, groups = prepare_colmap_sparse_execution(root, colmap, **options)
+        photo_preparation["elapsed_seconds"] = perf_counter()-photos_started
+        package.record_processing_step("photo_preparation", photo_preparation)
         for index, command in enumerate(sparse[:-2]):
-            execute(f"features-{index+1}", command + ["--FeatureExtraction.num_threads","4",
+            execute(f"{phase}-{index+1}", command + ["--FeatureExtraction.num_threads","4",
                     "--FeatureExtraction.max_image_size",str(FEATURE_IMAGE_MAX_SIZE),
                     "--SiftExtraction.max_num_features","4096"])
-    restore_colmap_photo_pixels(root, groups)
-    record_colmap_intake(root, groups, colmap)
-    execute("matching", sparse[-2] + ["--FeatureMatching.num_threads","4"])
-    execute("mapping", sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0",
-            "--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
-            "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
-            environment=MAPPING_ENVIRONMENT)
-    intake = record_colmap_intake(root, groups, colmap, include_registration=True)
-    if intake["registered_image_count"] < max(3, math.ceil(report.image_count*.8)):
-        raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
+        if small_copies is not None:
+            restore_colmap_photo_pixels(root, groups)
+        record_colmap_intake(root, groups, colmap)
+        return sparse, groups
+
+    def find_cameras(use_small_copies: bool) -> int:
+        """Align the photos and return how many have a camera."""
+        if use_small_copies:
+            with tempfile.TemporaryDirectory(dir=root, prefix=SMALL_COPIES_PREFIX) as small_copies:
+                sparse, groups = find_features(Path(small_copies))
+        else:
+            sparse, groups = find_features()
+        every_pair = sparse[-2] + ["--FeatureMatching.num_threads","4"]
+        matching = match_photos(root, every_pair, execute)
+        package.record_processing_step("photo_matching", matching)
+        minimum_photos = max(3, math.ceil(report.image_count*.8))
+
+        def aligned_photos() -> int:
+            return record_colmap_intake(root, groups, colmap, include_registration=True)["registered_image_count"]
+
+        def align() -> int:
+            align_cameras(
+                root, sparse[-1] + ["--Mapper.num_threads","4", "--Mapper.multiple_models","0"],
+                ["--Mapper.ba_global_frames_ratio",str(MAPPING_REFINE_GROWTH),
+                 "--Mapper.ba_global_points_ratio",str(MAPPING_REFINE_GROWTH)],
+                partial(execute, environment=MAPPING_ENVIRONMENT),
+                minimum_photos=minimum_photos, aligned_photos=aligned_photos,
+                record=partial(package.record_processing_step, "camera_alignment"))
+            return aligned_photos()
+
+        try:
+            aligned = align()
+        except (RuntimeError, ValueError):
+            if stopped() or matching["matched"] == "every_pair":
+                raise
+            aligned = 0
+        if matching["matched"] != "every_pair" and aligned < report.image_count*LIKELY_PAIRS_MINIMUM_ALIGNED:
+            # Match the pairs that were left out, then work out the camera positions again.
+            package.record_processing_step("photo_matching", {**matching, "matched":"every_pair",
+                "reason":f"only {aligned} of {report.image_count} photos aligned from the likely pairs"})
+            execute("matching-rest", every_pair)
+            shutil.rmtree(root/"sparse")
+            prepare_colmap_output_directories(root)
+            aligned = align()
+        if aligned < minimum_photos:
+            raise RuntimeError("Too few photos aligned for automatic object reconstruction; original capture is preserved")
+        return aligned
+
+    photo_preparation: dict[str, object] = {"features_from":"small_copies"}
+    try:
+        aligned_count = find_cameras(use_small_copies=True)
+    except Exception as error:
+        if perf_counter() >= deadline:
+            raise TimeoutError("Object alignment exceeded the reconstruction time limit") from error
+        if stopped():
+            raise
+        for name in ("database.db", "database.db-wal", "database.db-shm"):
+            (root/name).unlink(missing_ok=True)
+        shutil.rmtree(root/"sparse")
+        if shutil.disk_usage(root).free < report.image_count*FEATURE_BYTES_PER_PHOTO:
+            raise RuntimeError("The disk is full; free some space and submit the scan again") from error
+        # Small copies only save time, so start over from the photos themselves. When few
+        # photos overlap, either kind of features can align a capture the other cannot.
+        photo_preparation.update(features_from="full_size_photos", small_copies_error=str(error) or repr(error))
+        package.record_processing_step("photo_preparation", photo_preparation)
+        prepare_colmap_output_directories(root)
+        aligned_count = find_cameras(use_small_copies=False)
     undistort = build_colmap_dense_commands(root,colmap)[0] + [
         "--max_image_size",str(preset.prepared_image_max_size), "--num_threads","4"]
+    dense = root/"dense"
     try:
         # Given an empty photo folder, COLMAP logs every photo as unreadable but still
         # writes the same cameras; the much faster photo step then fills in the images.
@@ -209,13 +294,28 @@ def reconstruct_object(
             cameras = list(undistort)
             cameras[cameras.index("--image_path")+1] = no_photos
             execute("undistortion-cameras", cameras)
-        execute("undistortion", [sys.executable,"-m","app.photo_undistorter",str(root/"images"),
-                str(root/"sparse/0"),str(root/"dense"),"4"], cwd=Path(__file__).resolve().parents[1])
-    except RuntimeError:
-        # Start over with COLMAP alone, which handles more cameras and damaged photos.
-        shutil.rmtree(root/"dense")
+        try:
+            execute("undistortion", [sys.executable,"-m","app.photo_undistorter",str(root/"images"),
+                    str(root/"sparse/0"),str(dense),"4"], cwd=Path(__file__).resolve().parents[1])
+        except RuntimeError:
+            if commands[-1].get("returncode") == CANNOT_SAVE:
+                raise OSError("Prepared photos could not be saved; check the free disk space") from None
+            # Photos it did finish are complete, so only the others are redone below.
+        remaining = missing_photos(dense)
+        if remaining:
+            photo_list = logs/"undistortion-colmap-photos.txt"
+            photo_list.write_text("".join(f"{name}\n" for name in remaining))
+            execute("undistortion-colmap", undistort + ["--image_list_path",str(photo_list)])
+        write_photo_lists(dense)
+        package.record_processing_step("photo_straightening", {
+            "photo_count":aligned_count, "colmap_photo_count":len(remaining)})
+    except (RuntimeError, ValueError, FileNotFoundError, struct.error) as error:
+        # The cameras or their format are not what the photo step expects: use COLMAP alone.
+        shutil.rmtree(dense)
         prepare_colmap_output_directories(root)
         execute("undistortion-colmap", undistort)
+        package.record_processing_step("photo_straightening", {
+            "photo_count":aligned_count, "colmap_photo_count":aligned_count, "reason":str(error)})
 
     def export_cameras(source: Path, destination: Path) -> None:
         execute("mask-camera-export", [colmap.executable,"model_converter","--input_path",str(source),

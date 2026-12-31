@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from io import BytesIO
 import importlib.util
+from itertools import groupby
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -78,26 +80,65 @@ class ObjectPipelineInputTests(unittest.TestCase):
                     self.assertEqual(command[1],str(self.root/"dense/scene_dense.mvs"))
                     self.assertEqual(command[command.index("--mesh-file")+1],str(self.root/"dense/scene_mesh.ply"))
 
-    def fail_during_features(self, expected, target):
-        frames = load_scan_metadata(self.root/"metadata").frames
-        with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
-            generation = generate_mask_proposals(self.root, frames)
-        with patch("app.object_pipeline.generate_mask_proposals", return_value=generation), \
-                target, self.assertRaisesRegex(*expected):
-            reconstruct_object(validate_and_report_scan(self.root), "preview")
-        self.assertEqual(list(self.root.glob(".feature-photos.*")), [])
+    def align_with(self, align, native):
+        """Run up to camera alignment, which ``align`` stands in for, and return the native steps' states."""
+        generation = SimpleNamespace(generator="fake", source_revision="r", frames=[], report_path="r", review_masks=[])
+        for name, options in {
+            "generate_mask_proposals": {"return_value": generation},
+            "accept_automatic_masks": {"return_value": {"state": "accepted"}},
+            "prepare_colmap_sparse_execution": {"return_value": ([["colmap", "matching"], ["colmap", "mapping"]], {})},
+            "restore_colmap_photo_pixels": {}, "record_colmap_intake": {}, "align_cameras": {"side_effect": align},
+            "subprocess.run": {"side_effect": native},
+        }.items():
+            self.enterContext(patch(f"app.object_pipeline.{name}", **options))
+        messages = []
+        try:
+            reconstruct_object(validate_and_report_scan(self.root), "preview", progress=messages.append)
+        finally:
+            self.steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
+            self.states = [(item["phase"], item["state"]) for item in self.steps["automatic_object"]["commands"]]
+            self.messages = messages
 
-    def test_small_photo_copies_are_removed_when_feature_extraction_fails(self):
-        def failing_command(command, **kwargs):
-            self.assertEqual(len(list(self.root.glob(".feature-photos.*"))), 1)
-            return SimpleNamespace(returncode=1)
+    def test_a_slow_phone_position_step_is_stopped_early_and_mapping_continues(self):
+        class Aligned(BaseException):
+            """Ends the job here without looking like a failure to try again after."""
 
-        self.fail_during_features((RuntimeError, "features-1 failed"),
-                                  patch("app.object_pipeline.subprocess.run", side_effect=failing_command))
+        limits = []
 
-    def test_time_limit_while_shrinking_photos_is_reported_and_cleans_up(self):
-        self.fail_during_features((TimeoutError, "exceeded the reconstruction time limit"),
-                                  patch("app.object_pipeline.prepare_colmap_sparse_execution", side_effect=TimeoutError))
+        def native(command, **kwargs):
+            limits.append(kwargs["timeout"])
+            if command == ["colmap", "point_triangulator"]:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return SimpleNamespace(returncode=0)
+
+        def align(scan_dir, mapper, fewer_corrections, execute, **options):
+            with self.assertRaises(TimeoutError):
+                execute("mapping-phone-points", ["colmap", "point_triangulator"], limit_seconds=5)
+            execute("mapping", mapper + fewer_corrections)
+            options["record"]({"method": "photos_alone"})
+            raise Aligned
+
+        with self.assertRaises(Aligned):
+            self.align_with(align, native)
+        self.assertEqual(self.states, [("matching", "succeeded"), ("mapping-phone-points", "timed_out"),
+                                       ("mapping", "succeeded")])
+        self.assertEqual(limits[1], 5)
+        self.assertGreater(limits[2], 1000)
+        self.assertEqual(self.messages[-2:], ["Step 4 of 9: Working out camera positions."]*2)
+        self.assertEqual(self.steps["camera_alignment"]["method"], "photos_alone")
+
+    def test_a_stop_signal_starts_no_other_way_to_align(self):
+        def native(command, **kwargs):
+            return SimpleNamespace(returncode=-signal.SIGTERM if "point_triangulator" in command else 0)
+
+        def align(scan_dir, mapper, fewer_corrections, execute, **options):
+            with self.assertRaises(RuntimeError):
+                execute("mapping-phone-points", ["colmap", "point_triangulator"], limit_seconds=5)
+            execute("mapping", mapper + fewer_corrections)
+
+        with self.assertRaisesRegex(RuntimeError, "was stopped"):
+            self.align_with(align, native)
+        self.assertEqual(self.states, [("matching", "succeeded"), ("mapping-phone-points", "failed")])
 
     def run_pipeline(self, exit_code=lambda command: 0):
         """Run the whole object pipeline with every native tool replaced by exit_code."""
@@ -182,6 +223,68 @@ class ObjectPipelineInputTests(unittest.TestCase):
             self.assertEqual(mapper[mapper.index(f"--Mapper.ba_global_{option}_ratio")+1], "2.0")
         self.assertFalse(any(recorded.values()), recorded)
         self.assertIn("textured_mesh",outputs)
+
+    def align(self, matched, *results):
+        """Run up to the camera positions; ``results`` holds the photos that align, or the error, per set of matches."""
+        frames = load_scan_metadata(self.root/"metadata").frames
+        with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
+            generation = generate_mask_proposals(self.root, frames)
+        phases = []
+
+        def native_command(command, **kwargs):
+            phases.append(command[1])
+            if command[1] == "mapping":
+                output = Path(command[command.index("--output_path")+1])
+                self.assertEqual(list(output.iterdir()), [])
+                (output/"0").mkdir()
+            return SimpleNamespace(returncode=0)
+
+        def intake(*args, include_registration=False):
+            aligned = results[phases.count("matching")] if include_registration else 0
+            if isinstance(aligned, Exception):
+                raise aligned
+            return {"registered_image_count":aligned}
+
+        patches = {
+            "generate_mask_proposals": {"return_value":generation},
+            "prepare_colmap_sparse_execution": {"return_value":(
+                [["colmap","matching"],["colmap","mapping","--output_path",str(self.root/"sparse")]],{})},
+            "restore_colmap_photo_pixels": {},
+            "match_photos": {"return_value":{"matched":matched}},
+            "record_colmap_intake": {"side_effect":intake},
+            "build_colmap_dense_commands": {"side_effect":InterruptedError("reached the next step")},
+        }
+        for name, options in patches.items():
+            self.enterContext(patch(f"app.object_pipeline.{name}", **options))
+        with patch("app.object_pipeline.subprocess.run", side_effect=native_command):
+            try:
+                reconstruct_object(validate_and_report_scan(self.root), "preview")
+            except InterruptedError:
+                phases.append("next step")
+            finally:
+                self.phases = [phase for phase, _ in groupby(phases)]
+                steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
+                self.matching = steps["photo_matching"]
+
+    def test_likely_pairs_that_align_the_photos_are_enough(self):
+        self.align("likely_pairs", 5)
+        self.assertEqual(self.phases, ["mapping", "next step"])
+        self.assertEqual(self.matching["matched"], "likely_pairs")
+
+    def test_too_few_aligned_photos_match_the_remaining_pairs_and_align_again(self):
+        self.align("likely_pairs", 4, 5)
+        self.assertEqual(self.phases, ["mapping", "matching", "mapping", "next step"])
+        self.assertEqual(self.matching["matched"], "every_pair")
+        self.assertIn("only 4 of 5 photos", self.matching["reason"])
+
+    def test_a_failed_alignment_from_likely_pairs_is_retried_with_every_pair(self):
+        self.align("likely_pairs", ValueError("no model"), 5)
+        self.assertEqual(self.phases, ["mapping", "matching", "mapping", "next step"])
+
+    def test_alignment_from_every_pair_is_not_repeated(self):
+        with self.assertRaisesRegex(RuntimeError, "Too few photos aligned"):
+            self.align("every_pair", 3)
+        self.assertEqual(self.phases, ["mapping"])
 
 
 @unittest.skipUnless(importlib.util.find_spec("fastapi"),"FastAPI runtime not installed")
