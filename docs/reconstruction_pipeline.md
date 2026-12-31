@@ -13,7 +13,7 @@ COLMAP/OpenMVS reconstruction:
 
 When OpenMVS follows, it computes its own depth, so the backend and the GPU
 runner skip steps 5 and 6. The backend returns to them by itself if
-`DensifyPointCloud` fails or finds fewer than 10,000 points: it then meshes
+`DensifyPointCloud` fails twice or finds fewer than 10,000 points: it then meshes
 COLMAP's fused cloud, keeps the reviewed region and masks, and records a
 `depth_fallback` step in `metadata/processing.json`. That can add hours. Set
 `SCANNER_COLMAP_DENSE_CLOUD=on` to always run steps 5 and 6 as well.

@@ -21,6 +21,7 @@ from app.colmap_runner import (  # noqa: E402
     build_colmap_dense_commands,
     prepare_colmap_output_directories,
     prepare_colmap_sparse_execution,
+    promote_largest_sparse_model,
     record_colmap_intake,
 )
 from app.openmvs_runner import (  # noqa: E402
@@ -266,6 +267,7 @@ def execute(args: argparse.Namespace) -> None:
             )
             failure_phase = "verification"
             if not args.dry_run and command == sparse_commands[-1]:
+                promote_largest_sparse_model(scan_root)
                 colmap_intake = record_colmap_intake(
                     scan_root, image_groups, colmap_config, include_registration=True
                 )

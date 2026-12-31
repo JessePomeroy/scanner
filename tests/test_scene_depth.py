@@ -48,13 +48,18 @@ class FakeTools:
         self.dense = dense
         self.ran: list[str] = []
         self.commands: list[list[str]] = []
-        self.openmvs_points: int | None = 20_000  # None: the depth step crashes.
+        self.openmvs_points: int | None = 20_000  # None: the depth step always crashes.
+        self.passing_crashes = 0
+        self.oversized: dict[str, tuple[str, ...]] = {}  # Resolution levels a cloud is too big at.
         self.failing: str | None = None
+        self.level = ""
 
     def __call__(self, command, cwd=None):
         depth = command[0] == "DensifyPointCloud" and "--pointcloud-file" not in command
         name = command[1] if command[0] == "colmap" else "depth" if depth else command[0]
         self.ran.append(name)
+        if "--resolution-level" in command and depth:
+            self.level = command[command.index("--resolution-level") + 1]
         self.commands.append(command)
         if name == self.failing:
             raise subprocess.CalledProcessError(1, command)
@@ -79,6 +84,10 @@ class FakeTools:
             # The real tool crashes on COLMAP's depth maps.
             if self.openmvs_points is None or list(self.dense.glob("depth*.dmap")):
                 raise subprocess.CalledProcessError(1, command)
+            if self.passing_crashes:
+                self.passing_crashes -= 1
+                (self.dense / "depth0000.dmap").write_bytes(b"half written")
+                raise subprocess.CalledProcessError(-11, command)
             write_cloud(self.output(command), self.openmvs_points)
             self.output(command).with_suffix(".mvs").touch()
         elif name == "DensifyPointCloud":  # Cropping writes the cloud but no scene.
@@ -88,9 +97,57 @@ class FakeTools:
         elif name == "TextureMesh":
             (self.dense / "scene_textured.obj").write_text("mesh")
 
+        for cloud, levels in self.oversized.items():
+            if self.level in levels and (self.dense / cloud).is_file():
+                header, points = (self.dense / cloud).read_bytes().split(b"\nproperty float x", 1)
+                header = header.rsplit(b" ", 1)[0] + b" 10000001"
+                (self.dense / cloud).write_bytes(header + b"\nproperty float x" + points)
+
     @staticmethod
     def output(command) -> Path:
         return Path(command[command.index("-o") + 1]).with_suffix(".ply")
+
+
+class SparseModelTests(unittest.TestCase):
+    def test_later_steps_get_the_model_with_the_most_photos(self):
+        for photos in ([4, 254, 12], [254, 4], [7, 7], [9]):
+            with self.subTest(photos=photos), tempfile.TemporaryDirectory() as folder:
+                sparse = Path(folder) / "sparse"
+                for index, count in enumerate(photos):
+                    (sparse / str(index)).mkdir(parents=True)
+                    (sparse / str(index) / "images.bin").write_bytes(struct.pack("<Q", count))
+                    (sparse / str(index) / "was").write_text(str(index))
+                colmap_runner.promote_largest_sparse_model(Path(folder))
+                best = photos.index(max(photos))
+                self.assertEqual((sparse / "0/was").read_text(), str(best))
+                self.assertEqual((sparse / str(best) / "was").read_text(), "0")
+                self.assertEqual(len(list(sparse.iterdir())), len(photos))
+
+    def test_scan_with_a_failed_first_start_reports_every_photo(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def tools(command, cwd=None):
+                if command[1] == "mapper":
+                    for name, count in (("0", 2), ("1", 3)):
+                        (root / "sparse" / name).mkdir()
+                        (root / "sparse" / name / "images.bin").write_bytes(struct.pack("<Q", count))
+
+            commands = [["colmap", name] for name in ("feature_extractor", "matcher", "mapper")]
+            with (
+                patch.object(colmap_runner, "run_command", tools),
+                patch.object(
+                    colmap_runner, "prepare_colmap_sparse_execution", return_value=(commands, {})
+                ),
+                patch.object(
+                    colmap_runner, "verify_colmap_image_intake",
+                    side_effect=lambda *_: {"input_image_count": 3},
+                ),
+            ):
+                colmap_runner.run_colmap_sparse_pipeline(root, ColmapConfig())
+            intake = json.loads((root / "metadata/colmap_intake.json").read_text())
+            self.assertEqual(intake["registered_image_count"], 3)
+            self.assertEqual(intake["status"], "checks_passed")
 
 
 class OpenMVSDepthTests(ScanFixtureMixin, unittest.TestCase):
@@ -147,6 +204,16 @@ class OpenMVSDepthTests(ScanFixtureMixin, unittest.TestCase):
             run_openmvs_pipeline(self.root)
         self.assertFalse((self.dense / "scene_dense.ply").exists())
         self.assertNotIn("ReconstructMesh", self.tools.ran)
+
+    def test_depth_that_crashes_once_is_tried_again_from_the_start(self):
+        self.tools.passing_crashes = 1
+        run_openmvs_pipeline(self.root)
+        self.assertEqual(
+            self.tools.ran, ["InterfaceCOLMAP", "depth", "depth", "ReconstructMesh", "TextureMesh"]
+        )
+        self.tools.passing_crashes = 2
+        with self.assertRaisesRegex(OpenMVSDepthError, "code -11"):
+            run_openmvs_pipeline(self.root)
 
     def test_a_later_failure_is_not_a_depth_failure(self):
         self.tools.failing = "ReconstructMesh"
@@ -293,11 +360,13 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
         self.tools.openmvs_points = points
         record = self.resume(masks=masks)
         self.assertEqual(record.status, "complete", record.message)
+        depth = ["depth"] * (2 if points is None else 1)
         self.assertEqual(self.tools.ran[3:], [
-            "depth", "patch_match_stereo", "stereo_fusion", "InterfaceCOLMAP",
+            *depth, "patch_match_stereo", "stereo_fusion", "InterfaceCOLMAP",
             "DensifyPointCloud", "ReconstructMesh", "TextureMesh",
         ])
-        self.assertEqual("--StereoFusion.mask_path" in self.tools.commands[5], masks)
+        fusion = self.tools.commands[self.tools.ran.index("stereo_fusion")]
+        self.assertEqual("--StereoFusion.mask_path" in fusion, masks)
         self.assertEqual("--ignore-mask-label" in self.tools.commands[-1], masks)
         self.assertEqual(self.steps["depth_fallback"]["state"], "complete")
         self.assertIn(reason, self.steps["depth_fallback"]["reason"])
@@ -312,6 +381,31 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
 
     def test_too_few_points_fall_back_to_colmap_with_masks(self):
         self.check_fallback(points=50, reason="only 50 points", masks=True)
+
+    def test_too_many_points_are_computed_again_at_half_the_size(self):
+        self.tools.oversized = {"scene_dense.ply": ("1",)}
+        record = self.resume()
+        self.assertEqual(record.status, "complete", record.message)
+        self.assertEqual(self.tools.ran.count("depth"), 2)
+        self.assertEqual(self.tools.ran.count("ReconstructMesh"), 1)
+        self.assertNotIn("patch_match_stereo", self.tools.ran)
+        self.assertEqual(self.steps["openmvs"]["settings"]["resolution_level"], 2)
+
+    def test_scan_still_too_big_at_half_the_size_fails_before_meshing(self):
+        self.tools.oversized = {"scene_dense.ply": ("1", "2")}
+        record = self.resume()
+        self.assertEqual(record.status, "failed")
+        self.assertIn("exceeding the hard limit", record.message)
+        self.assertEqual(self.tools.ran.count("depth"), 2)
+        self.assertNotIn("ReconstructMesh", self.tools.ran)
+
+    def test_small_region_of_a_huge_cloud_keeps_full_detail(self):
+        self.tools.oversized = {"scene_dense_unscoped.ply": ("1",)}
+        record = self.resume()
+        self.assertEqual(record.status, "complete", record.message)
+        self.assertEqual(self.tools.ran.count("depth"), 1)
+        budget = self.steps["openmvs"]["unscoped_density_budget"]
+        self.assertEqual((budget["point_count"], budget["hard_limit"]), (10_000_001, 10_000_000))
 
     def test_fallback_reuses_a_dense_cloud_that_was_already_made(self):
         self.tools.openmvs_points = None
@@ -347,7 +441,8 @@ class SceneRouteTests(ScanFixtureMixin, unittest.TestCase):
         self.tools.openmvs_points = None
         record = self.process(run_openmvs=True, masks=True)
         self.assertEqual(record.status, "complete", record.message)
-        self.assertIn("--StereoFusion.mask_path", self.tools.commands[5])
+        fusion = self.tools.commands[self.tools.ran.index("stereo_fusion")]
+        self.assertIn("--StereoFusion.mask_path", fusion)
         self.assertEqual(self.cloud(record, "colmap_output"), "fused.ply")
         self.assertEqual(self.cloud(record, "openmvs_dense_point_cloud"), "scene.ply")
 

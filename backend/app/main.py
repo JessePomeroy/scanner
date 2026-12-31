@@ -14,6 +14,7 @@ from pathlib import Path
 import os
 import shutil
 import signal
+import sys
 from threading import Thread, current_thread, main_thread
 from typing import Annotated, BinaryIO, Iterator, Literal
 from urllib.parse import quote
@@ -39,7 +40,7 @@ from app.colmap_runner import (
     run_colmap_pipeline,
     run_colmap_stereo_fusion,
 )
-from app.density_budget import inspect_ply_point_budget
+from app.density_budget import PointCloudLimitError, inspect_ply_point_budget
 from app.early_start import EarlyStart, EarlyWork, discard
 from app.job_recovery import rebuild_damaged_records, reconcile_interrupted_jobs
 from app.heavy_work import (
@@ -1552,7 +1553,15 @@ def _build_textured_mesh(
 ) -> tuple[Path, OpenMVSConfig]:
     """Run OpenMVS, falling back to COLMAP's much slower depth if its own fails."""
     try:
-        return run_openmvs_pipeline(scan_root, openmvs_config), openmvs_config
+        try:
+            return run_openmvs_pipeline(scan_root, openmvs_config), openmvs_config
+        except PointCloudLimitError:
+            # Many large photos. Half their working size leaves about half of the points.
+            # A further step changes nothing: OpenMVS keeps photos at 640 pixels or more.
+            openmvs_config = replace(
+                openmvs_config, resolution_level=openmvs_config.resolution_level + 1
+            )
+            return run_openmvs_pipeline(scan_root, openmvs_config), openmvs_config
     except OpenMVSDepthError as error:
         fallback = {"reason": str(error), "point_cloud_source": "colmap_fused"}
     package.record_processing_step("depth_fallback", {**fallback, "state": "running"})
@@ -1826,9 +1835,13 @@ def _resume_scoped_scan(scan_id: str) -> None:
         )
         dense_dir = scan_root / "dense"
         unscoped_cloud = openmvs_unscoped_cloud_path(scan_root, openmvs_config)
-        unscoped_budget = inspect_ply_point_budget(
-            unscoped_cloud,
-            warning_limit=openmvs_config.point_warning_limit,
+        # Only the part inside the region had to stay below the limit.
+        unscoped_budget = replace(
+            inspect_ply_point_budget(
+                unscoped_cloud,
+                warning_limit=openmvs_config.point_warning_limit,
+                hard_limit=sys.maxsize,
+            ),
             hard_limit=openmvs_config.point_hard_limit,
         )
         scoped_verification = verify_point_cloud_in_region(

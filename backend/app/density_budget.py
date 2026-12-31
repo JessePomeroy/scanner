@@ -13,6 +13,10 @@ class PointCloudBudgetError(RuntimeError):
     """Raised when a dense point cloud is malformed or exceeds its hard budget."""
 
 
+class PointCloudLimitError(PointCloudBudgetError):
+    """Raised when a readable dense point cloud has too many points."""
+
+
 @dataclass(frozen=True)
 class PointCloudBudgetResult:
     path: Path
@@ -50,7 +54,7 @@ def inspect_ply_point_budget(
 
     point_count = _read_ply_vertex_count(path)
     if point_count > hard_limit:
-        raise PointCloudBudgetError(
+        raise PointCloudLimitError(
             f"Dense point cloud has {point_count} points, exceeding the hard limit of {hard_limit}"
         )
     return PointCloudBudgetResult(path, point_count, warning_limit, hard_limit)
