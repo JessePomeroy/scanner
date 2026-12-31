@@ -164,6 +164,9 @@ The script applies these OpenMVS patches from `scripts/toolchain`:
   100`), instead of every piece. The layout is the one it gives with one thread.
   For Objects, which pack fewer pieces another way, it uses one thread: sharing out
   so little work took longer whenever other programs kept the processor busy.
+- `openmvs-2.4.0-photo-choice.patch` speeds up how `TextureMesh` rates and picks a
+  photo for each face: photos are rated side by side, and settled choices are not
+  computed again. It builds on the fast-coloring patch and gives the same choices.
 
 Do not install neural packages into CachyOS's system Python, and do not
 unattendedly install changing AUR recipes. The current Arch CUDA package can be

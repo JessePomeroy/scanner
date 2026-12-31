@@ -1,0 +1,484 @@
+diff --git a/libs/MVS/SceneTexture.cpp b/libs/MVS/SceneTexture.cpp
+index 184b014..3ff6586 100644
+--- a/libs/MVS/SceneTexture.cpp
++++ b/libs/MVS/SceneTexture.cpp
+@@ -440,9 +440,16 @@ bool MeshTexture::ListCameraFaces(FaceDataViewArr& facesDatas, float fOutlierThr
+ 	TImage<real>::EMat mGrad[2];
+ 	FaceMap faceMap;
+ 	DepthMap depthMap;
++	struct ViewFace {
++		FIndex idxFace;
++		uint32_t area; // number of pixels
++		FaceData data;
++	};
++	std::vector<ViewFace> viewFaces; // faces seen by the view
++	std::vector<uint32_t> viewFaceIdxs; // for each face, its position in the list above plus one, or 0
+ 	#ifdef TEXOPT_USE_OPENMP
+ 	bool bAbort(false);
+-	#pragma omp parallel for private(imageGradMag, mGrad, faceMap, depthMap)
++	#pragma omp parallel for private(imageGradMag, mGrad, faceMap, depthMap, viewFaces, viewFaceIdxs) schedule(dynamic) ordered
+ 	for (int_t idx=0; idx<(int_t)views.size(); ++idx) {
+ 		#pragma omp flush (bAbort)
+ 		if (bAbort) {
+@@ -525,76 +532,64 @@ bool MeshTexture::ListCameraFaces(FaceDataViewArr& facesDatas, float fOutlierThr
+ 			if (!rasterer.validFace)
+ 				rasterer.Project(facet, triangleRasterizer);
+ 		}
+-		// compute the projection area of visible faces
+-		#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
+-		CLISTDEF0IDX(uint32_t,FIndex) areas(faces.size());
+-		areas.Memset(0);
+-		#endif
+-
+-		#ifdef TEXOPT_USE_OPENMP
+-		#pragma omp critical
+-		#endif
+-		{
+ 		// faceQuality is influenced by :
+ 		// + area: the higher the area the more gradient scores will be added to the face quality
+ 		// + sharpness: sharper image or image resolution or how close is to the face will result in higher gradient on the same face
+ 		//				ON GLOSS IMAGES it happens to have a high volatile sharpness depending on how the light reflects under different angles
+ 		// + angle: low angle increases the surface area
++		viewFaces.clear();
++		viewFaceIdxs.resize(faces.size(), 0);
+ 		for (int j=0; j<faceMap.rows; ++j) {
+ 			for (int i=0; i<faceMap.cols; ++i) {
+ 				const FIndex& idxFace = faceMap(j,i);
+ 				ASSERT((idxFace == NO_ID && depthMap(j,i) == 0) || (idxFace != NO_ID && depthMap(j,i) > 0));
+ 				if (idxFace == NO_ID)
+ 					continue;
+-				FaceDataArr& faceDatas = facesDatas[idxFace];
+-				#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
+-				uint32_t& area = areas[idxFace];
+-				if (area++ == 0) {
+-				#else
+-				if (faceDatas.empty() || faceDatas.back().idxView != idxView) {
+-				#endif
++				uint32_t& idxViewFace = viewFaceIdxs[idxFace];
++				if (idxViewFace == 0) {
+ 					// create new face-data
+-					FaceData& faceData = faceDatas.emplace_back();
+-					faceData.idxView = idxView;
+-					faceData.quality = imageGradMag(j,i);
++					viewFaces.emplace_back();
++					idxViewFace = (uint32_t)viewFaces.size();
++					ViewFace& viewFace = viewFaces.back();
++					viewFace.idxFace = idxFace;
++					viewFace.area = 1;
++					viewFace.data.idxView = idxView;
++					viewFace.data.quality = imageGradMag(j,i);
+ 					#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
+-					faceData.color = imageData.image(j,i);
++					viewFace.data.color = imageData.image(j,i);
+ 					#endif
+ 				} else {
+ 					// update face-data
+-					ASSERT(!faceDatas.empty());
+-					FaceData& faceData = faceDatas.back();
+-					ASSERT(faceData.idxView == idxView);
+-					faceData.quality += imageGradMag(j,i);
++					ViewFace& viewFace = viewFaces[idxViewFace-1];
++					++viewFace.area;
++					viewFace.data.quality += imageGradMag(j,i);
+ 					#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
+-					faceData.color += Color(imageData.image(j,i));
++					viewFace.data.color += Color(imageData.image(j,i));
+ 					#endif
+ 				}
+ 			}
+ 		}
+-		// adjust face quality with camera angle relative to face normal
+-		// tries to increase chances of a camera with perpendicular view on the surface (smoothened normals) to be selected
+-		FOREACH(idxFace, facesDatas) {
+-			FaceDataArr& faceDatas = facesDatas[idxFace];
+-			if (faceDatas.empty() || faceDatas.back().idxView != idxView)
+-				continue;
+-			const Face& f = faces[idxFace];
++		for (ViewFace& viewFace: viewFaces) {
++			// adjust face quality with camera angle relative to face normal
++			// tries to increase chances of a camera with perpendicular view on the surface (smoothened normals) to be selected
++			const Face& f = faces[viewFace.idxFace];
+ 			const Vertex faceCenter((vertices[f[0]] + vertices[f[1]] + vertices[f[2]]) / 3.f);
+ 			const Point3f camDir(Cast<Mesh::Type>(imageData.camera.C) - faceCenter);
+-			const Normal& faceNormal = scene.mesh.faceNormals[idxFace];
++			const Normal& faceNormal = scene.mesh.faceNormals[viewFace.idxFace];
+ 			const float cosFaceCam(MAXF(0.001f, ComputeAngle(camDir.ptr(), faceNormal.ptr())));
+-			faceDatas.back().quality *= SQUARE(cosFaceCam);
+-		}
+-		#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
+-		FOREACH(idxFace, areas) {
+-			const uint32_t& area = areas[idxFace];
+-			if (area > 0) {
+-				Color& color = facesDatas[idxFace].back().color;
+-				color = RGB2YCBCR(Color(color * (1.f/(float)area)));
+-			}
++			viewFace.data.quality *= SQUARE(cosFaceCam);
++			#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
++			Color& color = viewFace.data.color;
++			color = RGB2YCBCR(Color(color * (1.f/(float)viewFace.area)));
++			#endif
++			viewFaceIdxs[viewFace.idxFace] = 0;
+ 		}
++		// add the views to each face always in the same order, and do only that one view at a time
++		#ifdef TEXOPT_USE_OPENMP
++		#pragma omp ordered
+ 		#endif
+-		}
++		for (const ViewFace& viewFace: viewFaces)
++			facesDatas[viewFace.idxFace].emplace_back(viewFace.data);
+ 		++progress;
+ 	}
+ 	#ifdef TEXOPT_USE_OPENMP
+@@ -607,8 +602,11 @@ bool MeshTexture::ListCameraFaces(FaceDataViewArr& facesDatas, float fOutlierThr
+ 	if (fOutlierThreshold > 0) {
+ 		// try to detect outlier views for each face
+ 		// (views for which the face is occluded by a dynamic object in the scene, ex. pedestrians)
+-		for (FaceDataArr& faceDatas: facesDatas)
+-			FaceOutlierDetection(faceDatas, fOutlierThreshold);
++		#ifdef TEXOPT_USE_OPENMP
++		#pragma omp parallel for schedule(dynamic,1024)
++		#endif
++		for (int_t idxFace=0; idxFace<(int_t)facesDatas.size(); ++idxFace)
++			FaceOutlierDetection(facesDatas[(FIndex)idxFace], fOutlierThreshold);
+ 	}
+ 	#endif
+ 	return true;
+@@ -1197,7 +1195,11 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
+ 				}
+ 
+ 				// set data costs for all labels (except label 0 - undefined)
+-				FOREACH(f, facesDatas) {
++				#ifdef TEXOPT_USE_OPENMP
++				#pragma omp parallel for schedule(static)
++				#endif
++				for (int_t idxFace=0; idxFace<(int_t)facesDatas.size(); ++idxFace) {
++					const FIndex f((FIndex)idxFace);
+ 					const FaceDataArr& faceDatas = facesDatas[f];
+ 					if (faceDatas.empty()) {
+ 						// set costs for label 0 (undefined)
+@@ -1274,23 +1276,23 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
+ 			}
+ 			// remove all patches with invalid label (except the last one)
+ 			// and create the map from the old index to the new one
+-			mapIdxPatch.resize(nComponents);
+-			std::iota(mapIdxPatch.Begin(), mapIdxPatch.End(), 0);
+-			for (FIndex t = nComponents; t-- > 0; ) {
+-				if (texturePatches[t].label == NO_ID) {
+-					texturePatches.RemoveAtMove(t);
+-					mapIdxPatch.RemoveAtMove(t);
++			mapIdxPatch.resize(nComponents+1);
++			FIndex numPatches(0);
++			for (FIndex t = 0; t <= nComponents; ++t) {
++				if (t < nComponents && texturePatches[t].label == NO_ID) {
++					mapIdxPatch[t] = NO_ID;
++					continue;
+ 				}
++				if (numPatches != t) {
++					texturePatches[numPatches].label = texturePatches[t].label;
++					texturePatches[numPatches].faces.Swap(texturePatches[t].faces);
++				}
++				mapIdxPatch[t] = numPatches++;
+ 			}
+-			const unsigned numPatches(texturePatches.size()-1);
+-			uint32_t idxPatch(0);
+-			for (IndexArr::IDX i=0; i<mapIdxPatch.size(); ++i) {
+-				while (i < mapIdxPatch[i])
+-					mapIdxPatch.InsertAt(i++, numPatches);
+-				mapIdxPatch[i] = idxPatch++;
+-			}
+-			while (mapIdxPatch.size() <= nComponents)
+-				mapIdxPatch.Insert(numPatches);
++			texturePatches.resize(numPatches--);
++			for (uint32_t& idxPatch: mapIdxPatch)
++				if (idxPatch == NO_ID)
++					idxPatch = numPatches;
+ 		}
+ 	}
+ 	return true;
+diff --git a/libs/Math/LBP.h b/libs/Math/LBP.h
+index aec4076..9d20042 100644
+--- a/libs/Math/LBP.h
++++ b/libs/Math/LBP.h
+@@ -92,11 +92,6 @@ public:
+ 			node.label = label;
+ 			node.dataCost = dataCost;
+ 		}
+-		for (EdgeID edgeID: node.incomingEdges) {
+-			DirectedEdge& incomingEdge = edges[edgeID];
+-			incomingEdge.oldMsgs.push_back(0);
+-			incomingEdge.newMsgs.push_back(0);
+-		}
+ 	}
+ 	inline void SetDataCost(LabelID label, const DataCost& cost) {
+ 		SetDataCost(label, cost.nodeID, cost.cost);
+@@ -128,6 +123,10 @@ public:
+ 	}
+ 
+ 	void Optimize(unsigned num_iterations) {
++		for (DirectedEdge& edge: edges) {
++			edge.oldMsgs.resize(nodes[edge.nodeID2].labels.size(), 0);
++			edge.newMsgs.resize(nodes[edge.nodeID2].labels.size(), 0);
++		}
+ 		for (unsigned i = 0; i < num_iterations; ++i) {
+ 			#ifdef LBP_USE_OPENMP
+ 			#pragma omp parallel for
+@@ -229,40 +228,72 @@ public:
+ 
+ 	// Same inference as Optimize(), for the Potts model only: the smoothness cost is 0 when
+ 	// both labels are equal and not 0 (undefined), and maxCost otherwise.
+-	// A message then needs one pass over the labels instead of one per pair of labels, and
+-	// messages live in contiguous arrays. Terms are added in the same order as in Optimize(),
+-	// so both give the same labels. The messages can not be reused by a later Optimize().
++	// A message then needs one pass over the labels instead of one per pair of labels.
++	// Terms are added in the same order as in Optimize(), so both give the same labels.
++	// Most messages settle after some iterations, and a message computed from settled ones is the
++	// same again, so only the others are computed.
+ 	EnergyType OptimizePotts(EnergyType maxCost) {
+ 		TD_TIMER_STARTD();
+ 		const int_t numNodes((int_t)nodes.size()), numEdges((int_t)edges.size());
+-		// flatten the graph
+-		std::vector<size_t> nodeBegin(numNodes+1), inBegin(numNodes+1), msgBegin(numEdges+1);
+-		size_t numCosts(0), numIn(0), numMsgs(0);
++		// flatten the graph; the messages sent to a node are stored together, in the order of its incoming edges
++		std::vector<size_t> labelBegin(numNodes+1), inBegin(numNodes+1), msgBegin(numNodes+1);
++		size_t numLabels(0), numIn(0), numMsgs(0);
+ 		for (int_t n = 0; n < numNodes; ++n) {
+-			nodeBegin[n] = numCosts; numCosts += nodes[n].labels.size();
+-			inBegin[n] = numIn; numIn += nodes[n].incomingEdges.size();
++			const Node& node = nodes[n];
++			labelBegin[n] = numLabels; numLabels += node.labels.size();
++			inBegin[n] = numIn; numIn += node.incomingEdges.size();
++			msgBegin[n] = numMsgs; numMsgs += node.labels.size()*node.incomingEdges.size();
+ 		}
+-		nodeBegin[numNodes] = numCosts; inBegin[numNodes] = numIn;
+-		for (int_t e = 0; e < numEdges; ++e) {
+-			msgBegin[e] = numMsgs; numMsgs += nodes[edges[e].nodeID2].labels.size();
+-			std::vector<EnergyType>().swap(edges[e].newMsgs);
+-			std::vector<EnergyType>().swap(edges[e].oldMsgs);
+-		}
+-		msgBegin[numEdges] = numMsgs;
+-		std::vector<LabelID> labels; labels.reserve(numCosts);
+-		std::vector<EnergyType> costs; costs.reserve(numCosts);
+-		std::vector<EdgeID> incoming; incoming.reserve(numIn);
++		labelBegin[numNodes] = numLabels; inBegin[numNodes] = numIn; msgBegin[numNodes] = numMsgs;
++		std::vector<LabelID> labels(numLabels), nodeLabels(numNodes);
++		std::vector<EnergyType> costs(numLabels), nodeCosts(numNodes);
++		std::vector<NodeID> sources(numIn); // the node each message comes from...
++		std::vector<size_t> answers(numIn); // ... and the index of the message sent back to it
++		std::vector<size_t> edgeIn(numEdges);
+ 		LabelID maxLabel(0);
+-		for (const Node& node: nodes) {
+-			labels.insert(labels.end(), node.labels.begin(), node.labels.end());
+-			costs.insert(costs.end(), node.dataCosts.begin(), node.dataCosts.end());
+-			incoming.insert(incoming.end(), node.incomingEdges.begin(), node.incomingEdges.end());
++		#ifdef LBP_USE_OPENMP
++		#pragma omp parallel for reduction(max:maxLabel)
++		#endif
++		for (int_t n = 0; n < numNodes; ++n) {
++			const Node& node = nodes[n];
++			nodeLabels[n] = node.label;
++			nodeCosts[n] = node.dataCost;
++			std::copy(node.labels.begin(), node.labels.end(), labels.begin()+labelBegin[n]);
++			std::copy(node.dataCosts.begin(), node.dataCosts.end(), costs.begin()+labelBegin[n]);
+ 			for (LabelID label: node.labels)
+ 				maxLabel = std::max(maxLabel, label);
++			for (size_t k = 0; k < node.incomingEdges.size(); ++k)
++				edgeIn[node.incomingEdges[k]] = inBegin[n]+k;
++		}
++		#ifdef LBP_USE_OPENMP
++		#pragma omp parallel for
++		#endif
++		for (int_t e = 0; e < numEdges; ++e) {
++			sources[edgeIn[e]] = edges[e].nodeID1;
++			answers[edgeIn[e]] = edgeIn[e^1]; // SetNeighbors() adds both directions one after the other
+ 		}
+-		std::vector<EnergyType> oldMsgs(numMsgs, EnergyType(0)), newMsgs(numMsgs);
++		std::vector<size_t>().swap(edgeIn);
++		std::vector<EnergyType> msgs(numMsgs, EnergyType(0)), newMsgs(numMsgs);
++		std::vector<uint8_t> changed(numIn, 1), newChanged(numIn, 0);
++		// same as ComputeEnergy()
++		const auto ComputeEnergyPotts = [&]() {
++			EnergyType energy(0);
++			#ifdef LBP_USE_OPENMP
++			#pragma omp parallel for reduction(+:energy)
++			#endif
++			for (int_t n = 0; n < numNodes; ++n)
++				energy += nodeCosts[n];
++			#ifdef LBP_USE_OPENMP
++			#pragma omp parallel for reduction(+:energy)
++			#endif
++			for (int_t e = 0; e < numEdges; ++e) {
++				const LabelID label(nodeLabels[edges[e].nodeID1]);
++				energy += label == nodeLabels[edges[e].nodeID2] && label != 0 ? EnergyType(0) : maxCost;
++			}
++			return energy;
++		};
+ 		// iterate till convergence, same stop conditions as Optimize()
+-		EnergyType energy(ComputeEnergy()), diff(energy);
++		EnergyType energy(ComputeEnergyPotts()), diff(energy);
+ 		unsigned i(0), nIncreases(0), nTotalIncreases(0);
+ 		while (true) {
+ 			const EnergyType last_energy(energy);
+@@ -272,72 +303,100 @@ public:
+ 			{
+ 			std::vector<EnergyType> equal, differ; // energy of each label of the source node
+ 			std::vector<int> position(maxLabel+1, -1); // of each label in the source node
++			// compute the messages each node sends
+ 			#ifdef LBP_USE_OPENMP
+-			#pragma omp for
++			#pragma omp for schedule(dynamic,4096)
+ 			#endif
+-			for (int_t e = 0; e < numEdges; ++e) {
+-				const NodeID n1(edges[e].nodeID1), n2(edges[e].nodeID2);
+-				const size_t numLabels1(nodeBegin[n1+1]-nodeBegin[n1]);
+-				const size_t numLabels2(nodeBegin[n2+1]-nodeBegin[n2]);
+-				const LabelID* labels1 = labels.data()+nodeBegin[n1];
+-				const LabelID* labels2 = labels.data()+nodeBegin[n2];
+-				const EnergyType* costs1 = costs.data()+nodeBegin[n1];
+-				equal.resize(numLabels1); differ.resize(numLabels1);
+-				for (size_t k = 0; k < numLabels1; ++k) {
+-					equal[k] = costs1[k];
+-					differ[k] = costs1[k] + maxCost;
+-				}
+-				for (size_t idx = inBegin[n1]; idx < inBegin[n1+1]; ++idx) {
+-					const EdgeID in(incoming[idx]);
+-					if (edges[in].nodeID1 == n2)
++			for (int_t n1 = 0; n1 < numNodes; ++n1) {
++				const size_t numLabels1(labelBegin[n1+1]-labelBegin[n1]);
++				const LabelID* labels1 = labels.data()+labelBegin[n1];
++				const EnergyType* costs1 = costs.data()+labelBegin[n1];
++				bool bPosition(false);
++				for (size_t out = inBegin[n1]; out < inBegin[n1+1]; ++out) {
++					const NodeID n2(sources[out]);
++					bool bChanged(i == 0);
++					for (size_t in = inBegin[n1]; in < inBegin[n1+1] && !bChanged; ++in)
++						bChanged = changed[in] && sources[in] != n2;
++					if (!bChanged)
+ 						continue;
+-					const EnergyType* msgs = oldMsgs.data()+msgBegin[in];
++					equal.resize(numLabels1); differ.resize(numLabels1);
+ 					for (size_t k = 0; k < numLabels1; ++k) {
+-						equal[k] += msgs[k];
+-						differ[k] += msgs[k];
++						equal[k] = costs1[k];
++						differ[k] = costs1[k] + maxCost;
+ 					}
++					const EnergyType* inMsgs = msgs.data()+msgBegin[n1];
++					for (size_t in = inBegin[n1]; in < inBegin[n1+1]; ++in, inMsgs += numLabels1) {
++						if (sources[in] == n2)
++							continue;
++						for (size_t k = 0; k < numLabels1; ++k) {
++							equal[k] += inMsgs[k];
++							differ[k] += inMsgs[k];
++						}
++					}
++					EnergyType minDiffer(std::numeric_limits<EnergyType>::max());
++					for (size_t k = 0; k < numLabels1; ++k)
++						minDiffer = std::min(minDiffer, differ[k]);
++					if (!bPosition) {
++						bPosition = true;
++						for (size_t k = 0; k < numLabels1; ++k)
++							position[labels1[k]] = (int)k;
++					}
++					const size_t numLabels2(labelBegin[n2+1]-labelBegin[n2]);
++					const LabelID* labels2 = labels.data()+labelBegin[n2];
++					const size_t begin(msgBegin[n2]+(answers[out]-inBegin[n2])*numLabels2);
++					const EnergyType* outMsgs = msgs.data()+begin;
++					EnergyType* newOutMsgs = newMsgs.data()+begin;
++					EnergyType minMsg(std::numeric_limits<EnergyType>::max());
++					for (size_t j = 0; j < numLabels2; ++j) {
++						const int k(labels2[j] == 0 ? -1 : position[labels2[j]]);
++						newOutMsgs[j] = k < 0 ? minDiffer : std::min(minDiffer, equal[k]);
++						minMsg = std::min(minMsg, newOutMsgs[j]);
++					}
++					bool bDiffer(false);
++					for (size_t j = 0; j < numLabels2; ++j) {
++						newOutMsgs[j] -= minMsg;
++						bDiffer |= newOutMsgs[j] != outMsgs[j];
++					}
++					newChanged[answers[out]] = bDiffer;
+ 				}
+-				EnergyType minDiffer(std::numeric_limits<EnergyType>::max());
+-				for (size_t k = 0; k < numLabels1; ++k) {
+-					minDiffer = std::min(minDiffer, differ[k]);
+-					position[labels1[k]] = (int)k;
+-				}
+-				EnergyType* msgs = newMsgs.data()+msgBegin[e];
+-				EnergyType minMsg(std::numeric_limits<EnergyType>::max());
+-				for (size_t j = 0; j < numLabels2; ++j) {
+-					const int k(labels2[j] == 0 ? -1 : position[labels2[j]]);
+-					msgs[j] = k < 0 ? minDiffer : std::min(minDiffer, equal[k]);
+-					minMsg = std::min(minMsg, msgs[j]);
+-				}
+-				for (size_t j = 0; j < numLabels2; ++j)
+-					msgs[j] -= minMsg;
+-				for (size_t k = 0; k < numLabels1; ++k)
+-					position[labels1[k]] = -1;
++				if (bPosition)
++					for (size_t k = 0; k < numLabels1; ++k)
++						position[labels1[k]] = -1;
+ 			}
++			// collect the changed messages of each node and select its label
+ 			#ifdef LBP_USE_OPENMP
+-			#pragma omp for
++			#pragma omp for schedule(dynamic,4096)
+ 			#endif
+ 			for (int_t n = 0; n < numNodes; ++n) {
+-				Node& node = nodes[n];
+-				const size_t numLabels(node.labels.size());
+-				equal.assign(node.dataCosts.begin(), node.dataCosts.end());
+-				for (EdgeID in: node.incomingEdges) {
+-					const EnergyType* msgs = newMsgs.data()+msgBegin[in];
+-					for (size_t k = 0; k < numLabels; ++k)
+-						equal[k] += msgs[k];
++				const size_t numLabelsN(labelBegin[n+1]-labelBegin[n]);
++				bool bChanged(i == 0);
++				size_t begin(msgBegin[n]);
++				for (size_t in = inBegin[n]; in < inBegin[n+1]; ++in, begin += numLabelsN) {
++					changed[in] = newChanged[in];
++					if (!newChanged[in])
++						continue;
++					newChanged[in] = 0;
++					bChanged = true;
++					std::copy_n(newMsgs.begin()+begin, numLabelsN, msgs.begin()+begin);
+ 				}
++				if (!bChanged)
++					continue;
++				equal.assign(costs.begin()+labelBegin[n], costs.begin()+labelBegin[n+1]);
++				const EnergyType* inMsgs = msgs.data()+msgBegin[n];
++				for (size_t in = inBegin[n]; in < inBegin[n+1]; ++in, inMsgs += numLabelsN)
++					for (size_t k = 0; k < numLabelsN; ++k)
++						equal[k] += inMsgs[k];
+ 				EnergyType minEnergy(std::numeric_limits<EnergyType>::max());
+-				for (size_t k = 0; k < numLabels; ++k) {
++				for (size_t k = 0; k < numLabelsN; ++k) {
+ 					if (minEnergy > equal[k]) {
+ 						minEnergy = equal[k];
+-						node.label = node.labels[k];
+-						node.dataCost = node.dataCosts[k];
++						nodeLabels[n] = labels[labelBegin[n]+k];
++						nodeCosts[n] = costs[labelBegin[n]+k];
+ 					}
+ 				}
+ 			}
+ 			}
+-			oldMsgs.swap(newMsgs);
+-			energy = ComputeEnergy();
++			energy = ComputeEnergyPotts();
+ 			diff = last_energy - energy;
+ 			if (++i > 100 || diff == EnergyType(0))
+ 				break;
+@@ -351,6 +410,13 @@ public:
+ 				nIncreases = 0;
+ 			}
+ 		}
++		#ifdef LBP_USE_OPENMP
++		#pragma omp parallel for
++		#endif
++		for (int_t n = 0; n < numNodes; ++n) {
++			nodes[n].label = nodeLabels[n];
++			nodes[n].dataCost = nodeCosts[n];
++		}
+ 		DEBUG_ULTIMATE("Inference %s in %u iterations: %g energy (%s)", diff == EnergyType(0) ? "converged" : "stopped", i, energy, TD_TIMER_GET_FMT().c_str());
+ 		return energy;
+ 	}
