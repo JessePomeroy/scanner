@@ -1,0 +1,142 @@
+diff --git a/libs/MVS/RectsBinPack.cpp b/libs/MVS/RectsBinPack.cpp
+index 3a3fef6..1ddb046 100644
+--- a/libs/MVS/RectsBinPack.cpp
++++ b/libs/MVS/RectsBinPack.cpp
+@@ -31,6 +31,8 @@
+ 
+ #include "Common.h"
+ #include "RectsBinPack.h"
++#include <map>
++#include <functional>
+ 
+ using namespace MVS;
+ 
+@@ -99,7 +101,9 @@ MaxRectsBinPack::RectWIdxArr MaxRectsBinPack::Insert(RectWIdxArr& unplacedRects,
+ 
+ 		// find the best place to store this rectangle
+ 		#ifdef RECTPACK_USE_OPENMP
+-		#pragma omp parallel
++		// for little work use one thread: at every rectangle all threads wait for the slowest one,
++		// which takes far longer than the work itself while other programs use the processor
++		#pragma omp parallel if((size_t)unplacedRects.size()*freeRectangles.size() > 2000000)
+ 		{
+ 			int privBestScore1 = std::numeric_limits<int>::max();
+ 			int privBestScore2 = std::numeric_limits<int>::max();
+@@ -979,6 +983,8 @@ void SkylineBinPack::Init(int width, int height, bool useWasteMap_)
+ 
+ SkylineBinPack::RectWIdxArr SkylineBinPack::Insert(RectWIdxArr& unplacedRects, LevelChoiceHeuristic method)
+ {
++	if (method == LevelBottomLeft)
++		return InsertBottomLeft(unplacedRects);
+ 	RectWIdxArr placedRects;
+ 	while (!unplacedRects.IsEmpty()) {
+ 		int bestScore1 = std::numeric_limits<int>::max();
+@@ -1051,6 +1057,86 @@ SkylineBinPack::RectWIdxArr SkylineBinPack::Insert(RectWIdxArr& unplacedRects, L
+ 	return placedRects;
+ }
+ 
++// Same as Insert() with LevelBottomLeft, taking the first of equally good rectangles as one thread does,
++// but fast enough for hundreds of thousands of rectangles:
++// - rectangles of the same size fit equally well, so only one of each size is scored
++// - sizes are ordered by their shorter side, so the search stops at the first one bound to end too high
++SkylineBinPack::RectWIdxArr SkylineBinPack::InsertBottomLeft(RectWIdxArr& unplacedRects)
++{
++	// indices of the rectangles of each size, as a min-heap (indices past the end of the list are outdated)
++	typedef std::map<std::pair<int,int>, std::vector<IDX>> SizeMap;
++	SizeMap mapSizes;
++	FOREACH(i, unplacedRects)
++		mapSizes[std::make_pair(unplacedRects[i].rect.width, unplacedRects[i].rect.height)].push_back(i);
++	const auto ShortSide = [](SizeMap::const_iterator size) {
++		return MINF(size->first.first, size->first.second);
++	};
++	std::vector<SizeMap::iterator> sizes;
++	for (SizeMap::iterator size=mapSizes.begin(); size!=mapSizes.end(); ++size)
++		sizes.push_back(size);
++	std::sort(sizes.begin(), sizes.end(), [&](SizeMap::const_iterator a, SizeMap::const_iterator b) {
++		return ShortSide(a) < ShortSide(b);
++	});
++
++	RectWIdxArr placedRects;
++	while (!sizes.empty()) {
++		// the lowest level any of the rectangles can be placed at
++		int minLevel = std::numeric_limits<int>::max();
++		for (int i = 0; i < (int)skyLine.size(); ++i) {
++			int y;
++			if (RectangleFits(i, ShortSide(sizes.front()), 0, y))
++				minLevel = MINF(minLevel, y);
++		}
++		if (minLevel == std::numeric_limits<int>::max())
++			break;
++
++		// find the best place to store a rectangle
++		int bestScore1 = std::numeric_limits<int>::max();
++		int bestScore2 = std::numeric_limits<int>::max();
++		int bestSkylineIndex = -1;
++		size_t bestSize = 0;
++		Rect bestNode;
++		for (size_t s = 0; s < sizes.size() && minLevel + ShortSide(sizes[s]) <= bestScore1; ++s) {
++			int score1, score2, index;
++			Rect newNode(FindPositionForNewNodeBottomLeft(sizes[s]->first.first, sizes[s]->first.second, score1, score2, index));
++			if (index == -1)
++				continue;
++			if (score1 < bestScore1 || (score1 == bestScore1 && (score2 < bestScore2 ||
++				(score2 == bestScore2 && sizes[s]->second.front() < sizes[bestSize]->second.front())))) {
++				bestScore1 = score1;
++				bestScore2 = score2;
++				bestNode = newNode;
++				bestSkylineIndex = index;
++				bestSize = s;
++			}
++		}
++
++		// if no place found, give up
++		if (bestSkylineIndex == -1)
++			break;
++
++		// perform the actual packing
++		AddSkylineLevel(bestSkylineIndex, bestNode);
++		usedSurfaceArea += bestNode.area();
++		std::vector<IDX>& indices = sizes[bestSize]->second;
++		const IDX bestRectIndex(indices.front());
++		std::pop_heap(indices.begin(), indices.end(), std::greater<IDX>());
++		indices.pop_back();
++		placedRects.Insert(MaxRectsBinPack::RectWIdx{bestNode, unplacedRects[bestRectIndex].patchIdx});
++		unplacedRects.RemoveAt(bestRectIndex);
++		if (bestRectIndex < unplacedRects.GetSize()) {
++			// the last rectangle took the place of the removed one
++			const Rect& rect = unplacedRects[bestRectIndex].rect;
++			std::vector<IDX>& moved = mapSizes[std::make_pair(rect.width, rect.height)];
++			moved.push_back(bestRectIndex);
++			std::push_heap(moved.begin(), moved.end(), std::greater<IDX>());
++		}
++		if (indices.empty() || indices.front() >= unplacedRects.GetSize())
++			sizes.erase(sizes.begin()+bestSize);
++	}
++	return placedRects;
++}
++
+ SkylineBinPack::Rect SkylineBinPack::Insert(int width, int height, LevelChoiceHeuristic method)
+ {
+ 	if (useWasteMap) {
+@@ -1235,6 +1321,9 @@ SkylineBinPack::Rect SkylineBinPack::FindPositionForNewNodeBottomLeft(int width,
+ 	bestWidth = std::numeric_limits<int>::max();
+ 	Rect newNode;
+ 	for (int i = 0; i < (int)skyLine.size(); ++i) {
++		// even at the level of this node it would end higher than the best one
++		if (skyLine[i].y + MINF(width, height) > bestHeight)
++			continue;
+ 		int y;
+ 		if (RectangleFits(i, width, height, y)) {
+ 			if (y + height < bestHeight || (y + height == bestHeight && skyLine[i].width < bestWidth)) {
+diff --git a/libs/MVS/RectsBinPack.h b/libs/MVS/RectsBinPack.h
+index 08ed77c..66bd467 100644
+--- a/libs/MVS/RectsBinPack.h
++++ b/libs/MVS/RectsBinPack.h
+@@ -389,6 +389,7 @@ protected:
+ 	bool useWasteMap;
+ 	GuillotineBinPack wasteMap;
+ 
++	RectWIdxArr InsertBottomLeft(RectWIdxArr& unplacedRects);
+ 	Rect InsertBottomLeft(int width, int height);
+ 	Rect InsertMinWaste(int width, int height);
+ 
