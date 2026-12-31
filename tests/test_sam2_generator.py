@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import replace
 import hashlib
 import json
@@ -20,7 +21,7 @@ from app.mask_authoring import MaskAuthoringError, load_mask_authoring_plan, sin
 from app.mask_generator import MaskGenerationError, generate_mask_proposals
 from app.mask_review import MaskReviewBlockedError, MaskReviewError, accept_automatic_masks, load_mask_review
 from app.sam2_generator import Sam2MaskGenerator, Sam2Runtime, validate_sam2_inputs, verify_checkpoint
-from app.sam2_worker import prepare_photo
+from app.sam2_worker import prepare_photo, prepared_photo, tracking_order
 from app.scan_metadata import load_scan_metadata
 from app.scan_validator import ScanValidationError, validate_scan_package
 from heavy_work_fixture import isolated_heavy_work
@@ -211,6 +212,25 @@ class Sam2GeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"declared dimensions"):
             prepare_photo(source,self.frames[0],(683,1024))
 
+    def test_photos_are_prepared_in_the_order_tracking_asks_for_them(self):
+        self.assertEqual(tracking_order(5,0),[0,1,2,3,4])
+        self.assertEqual(tracking_order(5,2),[0,2,3,4,1])
+        self.assertEqual(tracking_order(5,4),[0,4,3,2,1])
+        self.assertEqual(tracking_order(1,0),[0])
+
+    def test_first_bad_photo_in_capture_order_is_the_one_reported(self):
+        preparing = {index:Future() for index in tracking_order(5,3)}
+        for index, photo in preparing.items():
+            if index in (1,4):
+                photo.set_exception(ValueError(f"photo {index}"))
+            else:
+                photo.set_result(index)
+        self.assertEqual(prepared_photo(preparing,3),3)
+        # Tracking from photo 3 reaches the bad photo 4 before the bad photo 1.
+        for index in (4,1):
+            with self.assertRaisesRegex(ValueError,"photo 1"):
+                prepared_photo(preparing,index)
+
     def test_input_boundary_rejects_wrong_order_duplicate_names_paths_and_symlinks(self):
         for frames in (
             (self.frames[0],replace(self.frames[1],timestamp=self.frames[0].timestamp),*self.frames[2:]),
@@ -230,6 +250,19 @@ class Sam2GeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(MaskGenerationError,"SHA256"):
             verify_checkpoint(path)
         with self.assertRaisesRegex(MaskGenerationError,"not installed"):
+            self.runtime.validate()
+
+    def test_failed_worker_names_a_wrong_model_file_as_the_reason(self):
+        checkpoint = self.root/"untrusted.pt"
+        checkpoint.write_bytes(b"not the approved model")
+        self.runtime = Sam2Runtime(Path(sys.executable),checkpoint)
+        failed = lambda command, **kwargs: SimpleNamespace(returncode=1)
+        with self.assertRaisesRegex(MaskGenerationError,"SHA256"):
+            self.generate(failed)
+        with patch("app.sam2_generator.verify_checkpoint"), self.assertRaisesRegex(MaskGenerationError,"sam2_worker.log"):
+            self.generate(failed)
+        checkpoint.unlink()
+        with self.assertRaisesRegex(MaskGenerationError,"missing or unsafe"):
             self.runtime.validate()
 
     def test_single_box_dispatch_selects_sam2_without_loading_torch_in_api(self):

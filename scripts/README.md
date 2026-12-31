@@ -32,7 +32,8 @@ Command-line entry points:
   OpenMVS densification with automatic ROI; the explicit
   `--openmvs-point-cloud-source colmap_fused --scope-mode unbounded` mode skips
   `DensifyPointCloud` and meshes `InterfaceCOLMAP`'s `scene.ply`. That mode
-  fails closed for masks, automatic ROI, or a reviewed region.
+  fails closed for masks or automatic ROI. It is also the only OpenMVS mode
+  that runs COLMAP's own depth steps, which take hours on a large scan.
   Default camera sharing batches decoded resolutions without renaming images
   or mask paths. Dry runs preserve the batch lists; real runs check exact
   COLMAP intake before matching and record registered-image coverage. After
@@ -78,6 +79,8 @@ Command-line entry points:
   source to round-trip the custom ZIP writer through Python `zipfile`.
 - `verify_capture_mask_mapper.swift`: verify identity, aspect-fill crop, and
   invalid-dimension behavior for preview-to-JPEG mask coordinates.
+- `verify_capture_mask_editor.swift`: verify that the outline screen's layers do
+  not grow with the outline.
 - `verify_reconstruction_job_client.swift`: exercise the iOS job client through
   mock HTTP and in-memory adapters.
 - `verify_scan_upload_client.swift`: verify multipart ZIP construction, shared
@@ -94,6 +97,8 @@ Command-line entry points:
   revision errors in the iPhone client.
 - `verify_mask_review_client.swift`: verify bounded mask-review evidence,
   quality-count validation, safe endpoints, and approve/reject job responses.
+- `verify_scene_coverage_markers.swift`: verify that the live path and surface
+  markers, updated piece by piece, match a full redraw.
 
 Initialize the official benchmark evidence record before running any Linux
 reconstruction command:

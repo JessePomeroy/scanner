@@ -140,7 +140,8 @@ class ObjectPipelineInputTests(unittest.TestCase):
             self.align_with(align, native)
         self.assertEqual(self.states, [("matching", "succeeded"), ("mapping-phone-points", "failed")])
 
-    def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
+    def run_pipeline(self, exit_code=lambda command: 0):
+        """Run the whole object pipeline with every native tool replaced by exit_code."""
         frames = load_scan_metadata(self.root/"metadata").frames
         with patch.object(Sam2Runtime, "validate"), patch("app.sam2_generator.subprocess.run", side_effect=fake_worker):
             generation = generate_mask_proposals(self.root, frames)
@@ -153,7 +154,7 @@ class ObjectPipelineInputTests(unittest.TestCase):
                 (self.root/"dense/scene_dense.ply").write_text(
                     "ply\nformat ascii 1.0\nelement vertex 300000\nend_header\n"
                 )
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=exit_code(command))
 
         patches = {
             "generate_mask_proposals": {"return_value":generation},
@@ -168,8 +169,43 @@ class ObjectPipelineInputTests(unittest.TestCase):
         for name, options in patches.items():
             self.enterContext(patch(f"app.object_pipeline.{name}", **options))
         with patch("app.object_pipeline.subprocess.run", side_effect=native_command):
-            outputs = reconstruct_object(validate_and_report_scan(self.root), "preview")
+            return reconstruct_object(validate_and_report_scan(self.root), "preview"), environments
 
+    def surface_attempts(self):
+        report = json.loads((self.root/"metadata/processing.json").read_text())["steps"]["automatic_object"]
+        return report.get("state"), [(command["state"], command["argv"][-1])
+                                     for command in report["commands"] if command["phase"] == "ReconstructMesh"]
+
+    def test_surface_uses_more_threads_and_the_other_openmvs_steps_keep_four(self):
+        self.run_pipeline()
+        self.assertEqual(self.surface_attempts(), ("succeeded", [("succeeded", "8")]))
+        steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
+        threads = {command["phase"]: command["argv"][-1] for command in steps["automatic_object"]["commands"]
+                   if command["phase"] in ("DensifyPointCloud", "TextureMesh")}
+        self.assertEqual(threads, {"DensifyPointCloud": "4", "TextureMesh": "4"})
+
+    def test_surface_failure_is_retried_with_four_threads_and_recorded(self):
+        outputs, _ = self.run_pipeline(lambda command: int(command[0] == "ReconstructMesh" and command[-1] != "4"))
+        self.assertEqual(self.surface_attempts(), ("succeeded", [("failed", "8"), ("succeeded", "4")]))
+        self.assertIn("textured_mesh", outputs)
+
+    def test_surface_failing_both_ways_stops_the_job(self):
+        with self.assertRaisesRegex(RuntimeError, "ReconstructMesh failed"):
+            self.run_pipeline(lambda command: int(command[0] == "ReconstructMesh"))
+        self.assertEqual(self.surface_attempts(), (None, [("failed", "8"), ("failed", "4")]))
+
+    def test_surface_running_out_of_time_is_not_retried(self):
+        def out_of_time(command):
+            if command[0] == "ReconstructMesh":
+                raise subprocess.TimeoutExpired(command, 1)
+            return 0
+
+        with self.assertRaisesRegex(TimeoutError, "time limit"):
+            self.run_pipeline(out_of_time)
+        self.assertEqual(self.surface_attempts(), (None, [("timed_out", "8")]))
+
+    def test_pipeline_serializes_density_evidence_and_reaches_texturing(self):
+        outputs, environments = self.run_pipeline()
         steps = json.loads((self.root/"metadata/processing.json").read_text())["steps"]
         self.assertEqual(steps["density_budget"]["path"],str(self.root/"dense/scene_dense.ply"))
         self.assertEqual(steps["density_budget"]["point_count"],300000)

@@ -1830,6 +1830,8 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
             "colmap_fused",
         )
         self.assertNotIn("DensifyPointCloud", [command[0] for command in report["commands"]])
+        self.assertIn("patch_match_stereo", [command[1] for command in report["commands"]])
+        self.assertTrue(report["outputs"]["dense_point_cloud"].endswith("fused.ply"))
         self.assertEqual(
             processing_step["state"],
             "planned",
@@ -1854,9 +1856,11 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
 
         with (
             patch("app.openmvs_runner.run_command") as run_command_mock,
+            patch("app.openmvs_runner.inspect_ply_point_budget") as depth_check,
             patch("app.openmvs_runner.inspect_openmvs_dense_cloud") as inspect_mock,
             patch("app.openmvs_runner.write_texture_report") as texture_check,
         ):
+            depth_check.return_value.point_count = 20_000
             result = run_openmvs_pipeline(scan_dir)
 
         self.assertEqual(result, scan_dir / "dense" / "scene_textured.obj")
@@ -2103,19 +2107,13 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
             OpenMVSConfig(point_cloud_source="invalid")  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "scope_mode='unbounded'"):
             OpenMVSConfig(point_cloud_source="colmap_fused")
-        with self.assertRaisesRegex(ValueError, "reviewed region"):
-            OpenMVSConfig(
-                point_cloud_source="colmap_fused",
-                scope_mode="unbounded",
-                region_path=Path("/tmp/region.roi"),
-            )
-        with self.assertRaisesRegex(ValueError, "does not yet support OpenMVS masks"):
+        with self.assertRaisesRegex(ValueError, "supports masks only when"):
             OpenMVSConfig(
                 point_cloud_source="colmap_fused",
                 scope_mode="unbounded",
                 mask_path=Path("/tmp/masks"),
             )
-        with self.assertRaisesRegex(ValueError, "does not yet support OpenMVS masks"):
+        with self.assertRaisesRegex(ValueError, "supports masks only when"):
             OpenMVSConfig(
                 point_cloud_source="colmap_fused",
                 scope_mode="unbounded",
@@ -3239,11 +3237,11 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
                 nonlocal terminal_write_failed
                 if values["status"] == "failed" and not terminal_write_failed:
                     terminal_write_failed = True
-                    raise OSError("injected status write failure")
+                    raise KeyboardInterrupt  # The backend is stopped right here.
                 return original_update(scan_id, **values)
 
             store.update = fail_first_terminal_update
-            with self.assertRaises(OSError):
+            with self.assertRaises(KeyboardInterrupt):
                 reconcile_interrupted_jobs(
                     store,
                     processing_dir=processing_dir,

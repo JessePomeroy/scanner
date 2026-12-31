@@ -15,7 +15,7 @@ import errno
 import json
 from pathlib import Path
 import shutil
-from time import time
+from time import monotonic, time
 import uuid
 
 from starlette.requests import ClientDisconnect
@@ -24,9 +24,15 @@ from app.storage import _run_blocking_cancellation_safe, _write_chunk
 
 
 MAX_UPLOAD_BYTES = 16 * 1024**3
+MAX_OPEN_UPLOADS = 8
 # Left free so job records and logs can still be written.
 FREE_SPACE_MARGIN_BYTES = 1024**3
 EXPIRY_SECONDS = 24 * 60 * 60
+CLEANUP_SECONDS = 60 * 60
+# A new upload may take the place of one that has been silent this long. The
+# page reconnects within seconds, so by then nobody is likely to come back.
+REPLACEABLE_SECONDS = 10 * 60
+REPLACEABLE_EMPTY_SECONDS = 60
 IDLE_SECONDS = 120.0
 WRITE_BYTES = 1024 * 1024
 READ_AHEAD_BYTES = 8 * 1024 * 1024
@@ -55,14 +61,14 @@ class ResumableUploads:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self._writers: dict[str, asyncio.Task[int]] = {}
+        self._last_active: dict[str, float] = {}
 
     def begin(self, size: int, options: dict[str, object]) -> str:
         """Open an upload of exactly ``size`` bytes and return its new id."""
         if size > MAX_UPLOAD_BYTES:
             raise ResumableUploadError(413, "That scan is too large to upload.")
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.remove_abandoned()
-        self._require_space(size)
+        self._make_room(size)
         upload_id = str(uuid.uuid4())
         try:
             self._part(upload_id).touch(exist_ok=False)
@@ -72,6 +78,7 @@ class ResumableUploads:
         except OSError as error:
             self.discard(upload_id)
             raise _storage_error(error) from error
+        self._last_active[upload_id] = monotonic()
         return upload_id
 
     def get(self, upload_id: str) -> PartialUpload:
@@ -91,6 +98,7 @@ class ResumableUploads:
         """
         upload = self.get(upload_id)
         await self._stop_writer(upload_id)
+        self._last_active[upload_id] = monotonic()
         offset = upload.offset
         if offset < upload.size:
             self._require_space(upload.size - offset)
@@ -129,12 +137,14 @@ class ResumableUploads:
         finally:
             if self._writers.get(upload_id) is writer:
                 del self._writers[upload_id]
+                self._last_active[upload_id] = monotonic()
 
     def completed(self, upload_id: str) -> PartialUpload:
         """Return an upload whose every declared byte is stored."""
         upload = self.get(upload_id)
         if upload_id in self._writers or upload.offset != upload.size:
             raise ResumableUploadError(409, "This upload is not complete yet.")
+        self._last_active[upload_id] = monotonic()
         return upload
 
     async def cancel(self, upload_id: str) -> None:
@@ -145,24 +155,73 @@ class ResumableUploads:
     def discard(self, upload_id: str) -> None:
         self._part(upload_id).unlink(missing_ok=True)
         self._declaration(upload_id).unlink(missing_ok=True)
+        self._last_active.pop(upload_id, None)
+
+    async def keep_clean(self) -> None:
+        """Remove abandoned uploads for as long as the server runs."""
+        while True:
+            await asyncio.sleep(CLEANUP_SECONDS)
+            try:
+                self.remove_abandoned()
+            except OSError:
+                pass  # An unreadable disk now may be readable next time.
 
     def remove_abandoned(self) -> list[str]:
         """Delete expired and half-created uploads; return the ids still open."""
         kept = []
         for upload_id in {path.stem for path in self.directory.glob("*.*")}:
-            if upload_id in self._writers:
-                kept.append(upload_id)
-                continue
             try:
-                modified = self.get(upload_id).path.stat().st_mtime
+                expired = self._silent_seconds(self.get(upload_id), upload_id) > EXPIRY_SECONDS
             except (ResumableUploadError, OSError):
-                self.discard(upload_id)
-                continue
-            if time() - modified > EXPIRY_SECONDS:
+                expired = upload_id not in self._writers
+            if expired:
                 self.discard(upload_id)
             else:
                 kept.append(upload_id)
         return kept
+
+    def _silent_seconds(self, upload: PartialUpload, upload_id: str) -> float:
+        """How long ago the client was last heard from; zero while it is sending.
+
+        The computer's clock can be corrected by hours at any time, so it is
+        only asked about files left by an earlier run of the server.
+        """
+        if upload_id in self._writers:
+            return 0.0
+        if upload_id not in self._last_active:
+            age = max(0.0, time() - upload.path.stat().st_mtime)
+            self._last_active[upload_id] = monotonic() - age
+        return monotonic() - self._last_active[upload_id]
+
+    def _make_room(self, size: int) -> None:
+        """Admit one more upload, replacing the longest-silent ones if that is enough.
+
+        Uploads that are receiving data, or were moments ago, are never touched:
+        the new one is refused instead.
+        """
+        uploads = {upload_id: self.get(upload_id) for upload_id in self.remove_abandoned()}
+        silent = {upload_id: self._silent_seconds(upload, upload_id) for upload_id, upload in uploads.items()}
+        candidates = [
+            upload_id for upload_id in sorted(silent, key=silent.get, reverse=True)
+            if silent[upload_id] > (REPLACEABLE_SECONDS if uploads[upload_id].offset else REPLACEABLE_EMPTY_SECONDS)
+        ]
+        replaced: list[str] = []
+        needed = size
+        while True:
+            # Space the others were promised is not free, though they have yet to fill it.
+            promised = sum(upload.size - upload.offset for upload in uploads.values())
+            try:
+                if len(uploads) >= MAX_OPEN_UPLOADS:
+                    raise ResumableUploadError(429, "Too many scans are being sent at once. Try again when one has finished.")
+                self._require_space(promised + needed)
+                break
+            except ResumableUploadError:
+                if not candidates:
+                    raise
+            replaced.append(candidates.pop(0))
+            needed -= uploads.pop(replaced[-1]).offset
+        for upload_id in replaced:
+            self.discard(upload_id)
 
     async def _stop_writer(self, upload_id: str) -> None:
         writer = self._writers.get(upload_id)

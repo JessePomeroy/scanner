@@ -139,19 +139,23 @@ toolchains after the base CachyOS environment is known:
 `scripts/build_reconstruction_tools.sh` does steps 1 and 2 with the pinned
 revisions, flags and patches. It expects METIS 5.2.1, GKlib, nanoflann 1.9.0 and
 VCG 2025.07 under `~/ScannerToolchains`, as on the recovered workstation. Each
-build goes into its own dated folder; `--link` switches `~/.local/bin` to it.
+build goes into its own new dated folder; `--link` switches `~/.local/bin` to it
+once every command starts, and `--back` undoes the switch.
 
 Run it again after a system upgrade replaces OpenCV, OpenImageIO or libjxl. Until
 then every command that used the old version stops with `error while loading
 shared libraries`, and each new model fails.
 
-The script applies two OpenMVS patches from `scripts/toolchain`:
+The script applies three OpenMVS patches from `scripts/toolchain`:
 
 - `openmvs-2.4.0-opencv5.patch` lets 2.4.0 compile with OpenCV 5 and Boost 1.89
   or newer.
 - `openmvs-2.4.0-fast-coloring.patch` speeds up how `TextureMesh` picks a photo
   for each face. Results match the original up to the order in which threads add
   numbers; with one thread they are the same files.
+- `openmvs-2.4.0-fusion-low-memory.patch` stops `DensifyPointCloud` from crashing
+  while it merges depth maps when free memory is just above the 8% of RAM it
+  keeps in reserve. With more free memory the output is unchanged.
 
 Do not install neural packages into CachyOS's system Python, and do not
 unattendedly install changing AUR recipes. The current Arch CUDA package can be
@@ -209,7 +213,8 @@ automatic `DensifyPointCloud` launch failed because the old runner resolved
 image paths from the backend directory; the runner's dense-workspace `cwd`
 fix is now present. A later retry from the correct dense directory got through
 image preparation and neighbor selection, then failed with OpenMVS CUDA
-`invalid argument (code 1)`.
+`invalid argument (code 1)`: it had loaded COLMAP's depth maps, which are larger
+than the size OpenMVS works at. The backend no longer hands them over.
 
 Manual recovery meshed the 9,343,817-point `InterfaceCOLMAP` `scene.ply`
 directly, yielding 3,652,543 vertices and 7,297,100 faces. Texturing took

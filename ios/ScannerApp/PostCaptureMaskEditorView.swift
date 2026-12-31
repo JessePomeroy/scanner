@@ -23,6 +23,12 @@ final class PostCaptureMaskEditorStore: ObservableObject {
     private let archiveURL: URL
     private let fileManager: FileManager
     private var existingRevision = 0
+    /// Representative photos that are already decoded, by frame.
+    private var decodedPhotos: [Int: UIImage] = [:]
+
+    /// The longest side of a photo in the editor, in pixels. That is more than any
+    /// iPhone shows here, and keeps all of the decoded photos small enough to hold.
+    private nonisolated static let maximumPhotoSize: CGFloat = 2_016
 
     init(
         archiveURL: URL,
@@ -72,6 +78,7 @@ final class PostCaptureMaskEditorStore: ObservableObject {
             )
             try loadExistingPlan(metadataDirectory: metadataDirectory)
             try loadSelectedImage()
+            decodeOtherSamples()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -211,16 +218,57 @@ final class PostCaptureMaskEditorStore: ObservableObject {
 
     private func loadSelectedImage() throws {
         guard let frame = selectedFrame else { throw MaskEditorError.invalidFrames }
+        if let decoded = decodedPhotos[frame.id] {
+            image = decoded
+            return
+        }
+        guard let loaded = Self.decodedPhoto(at: try photoURL(for: frame)) else {
+            throw MaskEditorError.invalidImage
+        }
+        decodedPhotos[frame.id] = loaded
+        image = loaded
+    }
+
+    /// Decodes the photos behind Previous and Next in the background. One that is not
+    /// ready, or cannot be read, is loaded when it is selected.
+    private func decodeOtherSamples() {
+        let photos = sampleIndices.map { frames[$0] }.compactMap { frame in
+            (try? photoURL(for: frame)).map { (frameID: frame.id, url: $0) }
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            for photo in photos {
+                guard await self?.needsPhoto(photo.frameID) == true,
+                      let decoded = Self.decodedPhoto(at: photo.url) else { continue }
+                await self?.keep(decoded, for: photo.frameID)
+            }
+        }
+    }
+
+    private func needsPhoto(_ frameID: Int) -> Bool {
+        decodedPhotos[frameID] == nil
+    }
+
+    private func keep(_ photo: UIImage, for frameID: Int) {
+        if needsPhoto(frameID) { decodedPhotos[frameID] = photo }
+    }
+
+    private nonisolated static func decodedPhoto(at url: URL) -> UIImage? {
+        guard let stored = UIImage(contentsOfFile: url.path),
+              stored.size.width > 0, stored.size.height > 0 else { return nil }
+        let scale = maximumPhotoSize / max(stored.size.width, stored.size.height)
+        guard scale < 1 else { return stored.preparingForDisplay() ?? stored }
+        let size = CGSize(width: stored.size.width * scale, height: stored.size.height * scale)
+        return stored.preparingThumbnail(of: size) ?? stored
+    }
+
+    private func photoURL(for frame: MaskEditorFrame) throws -> URL {
         let components = frame.image.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count == 2, components[0] == "images" else {
             throw MaskEditorError.invalidFrames
         }
         let url = try safeScanDirectory().appendingPathComponent(frame.image)
         try requireRegularFile(url, maximumBytes: 100 * 1_024 * 1_024)
-        guard let loaded = UIImage(contentsOfFile: url.path), loaded.size.width > 0, loaded.size.height > 0 else {
-            throw MaskEditorError.invalidImage
-        }
-        image = loaded
+        return url
     }
 
     private func safeScanDirectory() throws -> URL {

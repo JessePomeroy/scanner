@@ -255,6 +255,10 @@ def discover_standard_output_paths(scan_root: Path) -> dict[str, str]:
         except (ArtifactUnavailableError, UnsafeArtifactPathError):
             continue
         os.close(descriptor)
+        # A Scene scan without a fused cloud publishes OpenMVS's cloud under this name.
+        openmvs_cloud = Path("dense/scene_dense.ply")
+        if cloud == sparse_cloud and (resolved_root / openmvs_cloud).is_file():
+            cloud = openmvs_cloud
         candidates.append(("colmap_output", cloud))
         break
 
@@ -368,7 +372,9 @@ def bundle_textured_mesh(
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".textured-", suffix=".zip", delete=False) as file:
             temporary = Path(file.name)
         try:
-            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
+            # Level 3 makes the ZIP a third smaller than level 1 for a fraction of a
+            # second; higher levels take longer and save almost nothing more.
+            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as archive:
                 for name, source in files.items():
                     source.seek(0)
                     with archive.open(name, "w", force_zip64=True) as target:
