@@ -53,6 +53,12 @@ def list_artifacts_with_previews(
     outputs: Mapping[str, str], *, allowed_package_roots: Sequence[Path], create: bool
 ) -> list[ArtifactDescriptor]:
     """List artifacts, offering each OpenMVS cloud's preview in place of the cloud."""
+    # colmap_output can name the same cloud. It would take the place of the name with a preview.
+    clouds = {outputs[name] for name in OPENMVS_CLOUDS if name in outputs}
+    outputs = {
+        name: path for name, path in outputs.items()
+        if name in OPENMVS_CLOUDS or path not in clouds
+    }
     artifacts = list_downloadable_artifacts(outputs, allowed_package_roots=allowed_package_roots)
     previews: dict[str, str] = {}
     for artifact in artifacts:

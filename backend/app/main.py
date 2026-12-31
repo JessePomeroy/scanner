@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 import os
 import shutil
@@ -31,8 +33,14 @@ from app.artifacts import (
     rebase_output_paths,
     select_byte_range,
 )
-from app.colmap_runner import ColmapConfig, run_colmap_dense_pipeline, run_colmap_pipeline
+from app.colmap_runner import (
+    ColmapConfig,
+    run_colmap_dense_pipeline,
+    run_colmap_pipeline,
+    run_colmap_stereo_fusion,
+)
 from app.density_budget import inspect_ply_point_budget
+from app.early_start import EarlyStart, EarlyWork, discard
 from app.job_recovery import rebuild_damaged_records, reconcile_interrupted_jobs
 from app.heavy_work import (
     HeavyWorkBusy,
@@ -65,9 +73,11 @@ from app.mask_review import (
 )
 from app.openmvs_runner import (
     OpenMVSConfig,
+    OpenMVSDepthError,
     OpenMVSScopeMode,
     inspect_openmvs_dense_cloud,
     openmvs_mesh_input_cloud_path,
+    openmvs_unscoped_cloud_path,
     run_openmvs_pipeline,
     validate_openmvs_config_masks,
 )
@@ -141,10 +151,13 @@ async def lifespan(_: FastAPI):
     job_line.join(*queued)
     for scan_id, options in queued.items():
         start_object_job(scan_id, options)
+    discard_early_leftovers()
+    offer_early_start()
     cleaning = asyncio.create_task(uploads.keep_clean())
     yield
     cleaning.cancel()
     job_line.close()
+    await run_in_threadpool(early_start.make_way)
     await run_in_threadpool(end_running_tools)
     # Give the running job a moment to record how it ended or finish publishing.
     if await run_in_threadpool(job_line.running.acquire, timeout=STOP_GRACE_SECONDS):
@@ -153,6 +166,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="3D Scan Reconstruction Backend", lifespan=lifespan)
+logger = logging.getLogger("uvicorn.error")
 
 BASE_DIR = Path(os.environ.get("SCANNER_SCANS_DIR", "scans"))
 INCOMING_DIR = BASE_DIR / "incoming"
@@ -166,6 +180,7 @@ for directory in [INCOMING_DIR, PROCESSING_DIR, COMPLETED_DIR, FAILED_DIR, JOBS_
 
 jobs = JobStore(JOBS_DIR)
 job_line = JobLine(lambda order: jobs.save_line(order))
+early_start = EarlyStart()
 # Inside incoming, so a finished upload is moved there without copying.
 uploads = ResumableUploads(INCOMING_DIR / "resumable")
 
@@ -174,6 +189,16 @@ uploads = ResumableUploads(INCOMING_DIR / "resumable")
 OBJECT_UPLOAD_POLICY = os.environ.get("SCANNER_OBJECT_UPLOADS", "").strip().lower()
 if OBJECT_UPLOAD_POLICY not in ("", "one_box"):
     raise RuntimeError("SCANNER_OBJECT_UPLOADS must be unset or 'one_box'")
+# "on" also keeps COLMAP's own dense cloud, which adds hours to a Scene scan.
+COLMAP_DENSE_CLOUD = os.environ.get("SCANNER_COLMAP_DENSE_CLOUD", "").strip().lower()
+if COLMAP_DENSE_CLOUD not in ("", "on"):
+    raise RuntimeError("SCANNER_COLMAP_DENSE_CLOUD must be unset or 'on'")
+# "on" does the steps that need no box while a scan waits for its box.
+EARLY_START = os.environ.get("SCANNER_EARLY_START", "").strip().lower()
+if EARLY_START not in ("", "on"):
+    raise RuntimeError("SCANNER_EARLY_START must be unset or 'on'")
+# A scan whose box never came is not prepared again at every start of the backend.
+EARLY_START_MAX_AGE = timedelta(days=1)
 # Finished models are also copied here, one folder per scan. Unset: no copy.
 LIBRARY_DIR = (
     Path(os.environ["SCANNER_LIBRARY_DIR"]).expanduser().absolute()
@@ -534,7 +559,8 @@ def approve_scan_mask_review(
     reservation = None
     if record.stage == "awaiting_masks":
         try:
-            reservation = reserve_heavy_work(f"API foreground alignment {scan_id}")
+            with early_start.held_off():
+                reservation = reserve_heavy_work(f"API foreground alignment {scan_id}")
         except HeavyWorkBusy as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
     try:
@@ -819,6 +845,7 @@ def delete_scan(scan_id: str) -> dict[str, str]:
                        status="processing", stage="reconstructing", message="Deleting.")
         except JobClaimError as error:
             raise HTTPException(status_code=409, detail="This scan has already started.") from error
+        early_start.forget(scan_id)
     workspaces = {PROCESSING_DIR / scan_id, COMPLETED_DIR / scan_id, FAILED_DIR / scan_id}
     for name in ("package_dir", "interrupted_workspace"):
         declared = record.outputs.get(name)
@@ -971,7 +998,7 @@ def process_scan(
             )
             return
     try:
-        with heavy_work(f"API reconstruction {scan_id}"):
+        with early_start.held_off(), heavy_work(f"API reconstruction {scan_id}"):
             _process_scan(scan_id, incoming_zip, run_dense, run_openmvs,
                           scope_mode, use_masks, review_scope, mask_profile, prepared=prepared)
     except HeavyWorkBusy as error:
@@ -1030,6 +1057,7 @@ def _stage_object_job(scan_id: str, prepared: PreparedUpload, options: ObjectBox
                     "scan_report": str(prepared.package.report_path),
                 },
             )
+            offer_early_start()
             return
         if report.reconstruction_scope is not None:
             # The package chose its box but still carries a capture-time
@@ -1044,6 +1072,44 @@ def _stage_object_job(scan_id: str, prepared: PreparedUpload, options: ObjectBox
         record_processing_failure(scan_id, prepared.processing_dir, error)
         return
     start_object_job(scan_id, options)
+
+
+def offer_early_start() -> None:
+    """Let an idle computer begin on a scan that still waits for its box."""
+    if EARLY_START != "on":
+        return
+    try:
+        early_start.offer(next_early_work)
+    except Exception:
+        # A head start is optional: it must never fail a scan or stop the backend.
+        logger.exception("Early work could not start")
+
+
+def discard_early_leftovers() -> None:
+    """Free what an earlier run of the backend prepared: nothing vouches for it now."""
+    for record in jobs.list_active():
+        if record.stage == "awaiting_box":
+            with suppress(HTTPException, OSError):
+                discard(_active_scan_root(record.scan_id))
+
+
+def next_early_work() -> EarlyWork | None:
+    """Pick the newest scan waiting for its box, or none while a job wants the computer."""
+    if job_line.closed or not job_line.is_empty():
+        return None
+    oldest = datetime.now(timezone.utc) - EARLY_START_MAX_AGE
+    for record in jobs.list_active():
+        if record.stage != "awaiting_box" or not record.image_count or not early_start.needs(record.scan_id):
+            continue
+        if record.created_at is None or datetime.fromisoformat(record.created_at) < oldest:
+            continue
+        try:
+            scan_root = _active_scan_root(record.scan_id)
+            options = load_object_box_checkpoint(scan_root)
+            return EarlyWork(record.scan_id, scan_root, options.preset, record.image_count)
+        except (HTTPException, ObjectBoxError):
+            continue
+    return None
 
 
 def queued_object_jobs() -> dict[str, ObjectBoxOptions]:
@@ -1105,7 +1171,7 @@ def run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
     """Wait in line for the shared admission, then reconstruct. One heavy job runs at a time."""
     job_line.join(scan_id)
     try:
-        reservation = _wait_for_turn(scan_id)
+        reservation = _wait_for_turn(scan_id, options.preset)
         job_line.admitted()
         with job_line.running:
             if job_line.closed:
@@ -1118,9 +1184,10 @@ def run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
     finally:
         # Finished, failed or crashed: never hold up the jobs behind.
         job_line.leave(scan_id)
+    offer_early_start()
 
 
-def _wait_for_turn(scan_id: str) -> Reservation:
+def _wait_for_turn(scan_id: str, preset: ObjectPresetName) -> Reservation:
     """Return the admission, or raise HeavyWorkBusy when waiting is over or pointless."""
     deadline = monotonic() + ADMISSION_WAIT_SECONDS
     announced = False
@@ -1131,7 +1198,8 @@ def _wait_for_turn(scan_id: str) -> Reservation:
         freed = freed_count()
         if job_line.may_ask(scan_id):
             try:
-                return reserve_heavy_work(f"API object reconstruction {scan_id}")
+                return (early_start.make_way(scan_id, preset)
+                        or reserve_heavy_work(f"API object reconstruction {scan_id}"))
             except HeavyWorkUnavailable:
                 raise
             except HeavyWorkBusy as error:
@@ -1177,7 +1245,9 @@ def _run_object_job(scan_id: str, options: ObjectBoxOptions) -> None:
             progress=lambda message: jobs.update(
                 scan_id, status="processing", stage="reconstructing", message=message,
             ),
+            early=early_start.work_for(scan_id, scan_root),
         )
+        early_start.forget(scan_id)
         _complete_reconstruction(scan_id, processing_dir, scan_root, outputs,
                                  report.image_count, report.frame_count, object_job=True,
                                  retro_requested=options.export_style == "retro")
@@ -1297,6 +1367,8 @@ def _process_scan(
         colmap_fusion_mask_path = (
             scan_root / "dense" / "colmap_masks" if masks_available else None
         )
+        # Without OpenMVS, the fused cloud is the result.
+        dense_stereo = COLMAP_DENSE_CLOUD == "on" or not run_openmvs
         mask_conversion = None
 
         def prepare_dense_masks() -> None:
@@ -1321,7 +1393,7 @@ def _process_scan(
                     "result": mask_conversion.as_dict(),
                 },
             )
-            if profile.colmap_stereo_fusion:
+            if profile.colmap_stereo_fusion and dense_stereo:
                 assert colmap_fusion_mask_path is not None
                 stage_colmap_fusion_masks(
                     dense_mask_path,
@@ -1338,6 +1410,7 @@ def _process_scan(
         )
         colmap_config = ColmapConfig(
             use_gpu=True,
+            dense_stereo=dense_stereo,
             feature_mask_path=(
                 capture_mask_path
                 if masks_available and profile.colmap_features
@@ -1345,7 +1418,7 @@ def _process_scan(
             ),
             stereo_fusion_mask_path=(
                 colmap_fusion_mask_path
-                if masks_available and profile.colmap_stereo_fusion
+                if masks_available and profile.colmap_stereo_fusion and dense_stereo
                 else None
             ),
         )
@@ -1370,6 +1443,7 @@ def _process_scan(
                 "output": str(colmap_output),
                 "mask_profile": profile.name,
                 "feature_masks": colmap_config.feature_mask_path is not None,
+                "dense_stereo": colmap_config.dense_stereo,
                 "stereo_fusion_masks": colmap_config.stereo_fusion_mask_path is not None,
             },
         )
@@ -1442,7 +1516,9 @@ def _process_scan(
                     masks_available and profile.openmvs_texturing
                 ),
             )
-            textured_mesh = run_openmvs_pipeline(scan_root, openmvs_config)
+            textured_mesh, openmvs_config = _build_textured_mesh(
+                scan_id, scan_root, package, colmap_config, openmvs_config
+            )
             density_budget = inspect_openmvs_dense_cloud(scan_root, openmvs_config)
             mask_validation = validate_openmvs_config_masks(scan_root, openmvs_config)
             package.record_processing_step(
@@ -1458,6 +1534,7 @@ def _process_scan(
                     "automatic_mask_conversion": auto_masks,
                 },
             )
+            outputs["colmap_output"] = str(_scene_point_cloud(scan_root, openmvs_config))
             outputs["openmvs_dense_point_cloud"] = str(
                 openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
             )
@@ -1467,6 +1544,49 @@ def _process_scan(
                                  report.image_count, report.frame_count)
     except Exception as error:
         record_processing_failure(scan_id, processing_dir, error)
+
+
+def _build_textured_mesh(
+    scan_id: str, scan_root: Path, package: PreparedScanPackage,
+    colmap_config: ColmapConfig, openmvs_config: OpenMVSConfig,
+) -> tuple[Path, OpenMVSConfig]:
+    """Run OpenMVS, falling back to COLMAP's much slower depth if its own fails."""
+    try:
+        return run_openmvs_pipeline(scan_root, openmvs_config), openmvs_config
+    except OpenMVSDepthError as error:
+        fallback = {"reason": str(error), "point_cloud_source": "colmap_fused"}
+    package.record_processing_step("depth_fallback", {**fallback, "state": "running"})
+    started_at = perf_counter()
+    if not colmap_config.dense_stereo:
+        jobs.update(
+            scan_id,
+            status="processing",
+            stage="meshing",
+            message="The fast depth step failed. Using the slow one instead, which can take hours.",
+        )
+        if openmvs_config.mask_path is not None:
+            masks = scan_root / "dense" / "colmap_masks"
+            stage_colmap_fusion_masks(
+                openmvs_config.mask_path, scan_root / "dense" / "images", masks
+            )
+            colmap_config = replace(colmap_config, stereo_fusion_mask_path=masks)
+        run_colmap_stereo_fusion(scan_root, colmap_config)
+    # Finding the region automatically belongs to the step that failed.
+    config = replace(
+        openmvs_config, point_cloud_source="colmap_fused", scope_mode="unbounded",
+        fused_with_masks=colmap_config.stereo_fusion_mask_path is not None,
+    )
+    textured_mesh = run_openmvs_pipeline(scan_root, config)
+    package.record_processing_step("depth_fallback", {
+        **fallback, "state": "complete", "elapsed_seconds": perf_counter() - started_at,
+    })
+    return textured_mesh, config
+
+
+def _scene_point_cloud(scan_root: Path, openmvs_config: OpenMVSConfig) -> Path:
+    """Return COLMAP's dense cloud, or OpenMVS's when COLMAP's was not made."""
+    fused = scan_root / "dense" / "fused.ply"
+    return fused if fused.is_file() else openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
 
 
 def _complete_reconstruction(
@@ -1503,7 +1623,7 @@ def _complete_reconstruction(
 
 def resume_masked_alignment(scan_id: str) -> None:
     try:
-        with heavy_work(f"API foreground alignment {scan_id}"):
+        with early_start.held_off(), heavy_work(f"API foreground alignment {scan_id}"):
             _resume_masked_alignment(scan_id)
     except HeavyWorkBusy as error:
         jobs.update(scan_id, status="processing", stage="awaiting_masks", message=str(error))
@@ -1594,7 +1714,7 @@ def _resume_masked_alignment(scan_id: str) -> None:
 
 def resume_scoped_scan(scan_id: str) -> None:
     try:
-        with heavy_work(f"API reviewed reconstruction {scan_id}"):
+        with early_start.held_off(), heavy_work(f"API reviewed reconstruction {scan_id}"):
             _resume_scoped_scan(scan_id)
     except HeavyWorkBusy as error:
         jobs.update(scan_id, status="processing", stage="awaiting_scope", message=str(error))
@@ -1617,6 +1737,7 @@ def _resume_scoped_scan(scan_id: str) -> None:
         colmap_fusion_mask_path = (
             scan_root / "dense" / "colmap_masks" if masks_available else None
         )
+        dense_stereo = COLMAP_DENSE_CLOUD == "on"
         mask_conversion = None
 
         def prepare_dense_masks() -> None:
@@ -1636,7 +1757,7 @@ def _resume_scoped_scan(scan_id: str) -> None:
                     "result": mask_conversion.as_dict(),
                 },
             )
-            if profile.colmap_stereo_fusion:
+            if profile.colmap_stereo_fusion and dense_stereo:
                 assert colmap_fusion_mask_path is not None
                 stage_colmap_fusion_masks(
                     dense_mask_path,
@@ -1654,9 +1775,10 @@ def _resume_scoped_scan(scan_id: str) -> None:
 
         colmap_config = ColmapConfig(
             use_gpu=True,
+            dense_stereo=dense_stereo,
             stereo_fusion_mask_path=(
                 colmap_fusion_mask_path
-                if masks_available and profile.colmap_stereo_fusion
+                if masks_available and profile.colmap_stereo_fusion and dense_stereo
                 else None
             ),
         )
@@ -1673,6 +1795,7 @@ def _resume_scoped_scan(scan_id: str) -> None:
                 "elapsed_seconds": perf_counter() - started_at,
                 "output": str(colmap_output),
                 "mask_profile": profile.name,
+                "dense_stereo": colmap_config.dense_stereo,
                 "stereo_fusion_masks": colmap_config.stereo_fusion_mask_path is not None,
             },
         )
@@ -1698,10 +1821,13 @@ def _resume_scoped_scan(scan_id: str) -> None:
             region_path=roi_path,
         )
         started_at = perf_counter()
-        textured_mesh = run_openmvs_pipeline(scan_root, openmvs_config)
+        textured_mesh, openmvs_config = _build_textured_mesh(
+            scan_id, scan_root, package, colmap_config, openmvs_config
+        )
         dense_dir = scan_root / "dense"
+        unscoped_cloud = openmvs_unscoped_cloud_path(scan_root, openmvs_config)
         unscoped_budget = inspect_ply_point_budget(
-            dense_dir / "scene_dense_unscoped.ply",
+            unscoped_cloud,
             warning_limit=openmvs_config.point_warning_limit,
             hard_limit=openmvs_config.point_hard_limit,
         )
@@ -1736,8 +1862,8 @@ def _resume_scoped_scan(scan_id: str) -> None:
             },
         )
         outputs = {
-            "colmap_output": str(colmap_output),
-            "openmvs_unscoped_dense_point_cloud": str(dense_dir / "scene_dense_unscoped.ply"),
+            "colmap_output": str(_scene_point_cloud(scan_root, openmvs_config)),
+            "openmvs_unscoped_dense_point_cloud": str(unscoped_cloud),
             "openmvs_dense_point_cloud": str(
                 openmvs_mesh_input_cloud_path(scan_root, openmvs_config)
             ),
@@ -1880,6 +2006,7 @@ def record_processing_failure(
     scan_id: str, processing_dir: Path | None, error: Exception
 ) -> JobRecord:
     """Preserve partial work without letting a secondary move hide the cause."""
+    early_start.forget(scan_id)
     if isinstance(error, ProcessingPreparationError):
         processing_dir = error.workspace
     message = str(error)

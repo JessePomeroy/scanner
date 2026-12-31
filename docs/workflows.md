@@ -468,8 +468,8 @@ In this mode `InterfaceCOLMAP` imports `dense/fused.ply` and writes the
 view-aware `dense/scene.ply`. The runner skips `DensifyPointCloud`, applies the
 same point-count budget to `scene.ply`, and passes it to `ReconstructMesh` with
 `--pointcloud-file`. The mode fails before execution if combined with automatic
-ROI, OpenMVS masks, or a reviewed reconstruction region; those scope paths are
-not yet supported for the COLMAP-fused source.
+ROI or OpenMVS masks. It is the only OpenMVS mode in which this runner computes
+COLMAP's own depth, which takes hours on a large scan.
 
 To use pre-generated masks, place one 8-bit grayscale PNG beside the equivalent
 relative image path under `dense/masks`, replace the source extension with
@@ -481,7 +481,8 @@ The preserved July benchmark completed CUDA COLMAP. Its automatic OpenMVS run
 first failed because image paths were resolved from the wrong working directory
 (fixed for backend execution on current `main`; this change also embeds the
 dense working folder in generated plans); a later retry reached an
-OpenMVS CUDA invalid-argument failure. Manually meshing the
+OpenMVS CUDA invalid-argument failure, caused by COLMAP depth maps larger than
+the size OpenMVS works at. Manually meshing the
 `InterfaceCOLMAP`-imported cloud recovered a textured OBJ with 3,652,543
 vertices, 7,297,100 faces, and two 8192-pixel JPEG atlases. An automated rerun,
 a reviewed GLB, and the paired Gaussian output remain outstanding.

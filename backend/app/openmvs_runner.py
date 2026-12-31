@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
+import sys
 from app.heavy_work import guarded, native_kwargs
 from typing import Any, Literal
 
-from app.density_budget import PointCloudBudgetResult, inspect_ply_point_budget
+from app.density_budget import PointCloudBudgetError, PointCloudBudgetResult, inspect_ply_point_budget
 from app.texture_policy import TextureSettings
 from app.texture_quality import write_texture_report
 from app.mask_processor import (
@@ -20,6 +21,12 @@ from app.mask_processor import (
 
 OpenMVSScopeMode = Literal["auto_roi", "unbounded"]
 OpenMVSPointCloudSource = Literal["openmvs_densify", "colmap_fused"]
+# Real scans give hundreds of thousands of points. Below this, depth has failed.
+MINIMUM_DENSE_POINTS = 10_000
+
+
+class OpenMVSDepthError(RuntimeError):
+    """OpenMVS could not compute usable depth from the photos."""
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,7 @@ class OpenMVSConfig:
     point_warning_limit: int = 2_000_000
     point_hard_limit: int = 10_000_000
     point_cloud_source: OpenMVSPointCloudSource = "openmvs_densify"
+    fused_with_masks: bool = False
     texture: TextureSettings = TextureSettings()
 
     def __post_init__(self) -> None:
@@ -80,13 +88,10 @@ class OpenMVSConfig:
                     "The colmap_fused OpenMVS source requires scope_mode='unbounded'; "
                     "automatic ROI estimation belongs to DensifyPointCloud"
                 )
-            if self.region_path is not None:
+            if (self.mask_path is not None or self.texture_use_masks) and not self.fused_with_masks:
                 raise ValueError(
-                    "The colmap_fused OpenMVS source does not yet support a reviewed region"
-                )
-            if self.mask_path is not None or self.texture_use_masks:
-                raise ValueError(
-                    "The colmap_fused OpenMVS source does not yet support OpenMVS masks"
+                    "The colmap_fused OpenMVS source supports masks only when "
+                    "COLMAP's fusion applied them"
                 )
 
     def report_settings(self) -> dict[str, Any]:
@@ -102,7 +107,8 @@ class OpenMVSConfig:
             "point_cloud_source": self.point_cloud_source,
             "densification_enabled": densification_enabled,
             "mesh_input_point_cloud": (
-                "scene_dense.ply" if densification_enabled else "scene.ply"
+                "scene_dense.ply" if densification_enabled or self.region_path is not None
+                else "scene.ply"
             ),
             "scope_mode": self.scope_mode,
             "resolution_level": self.resolution_level if densification_enabled else None,
@@ -136,8 +142,8 @@ def build_openmvs_commands(scan_dir: Path, config: OpenMVSConfig | None = None) 
     scene = dense_dir / "scene.mvs"
     interface_cloud = dense_dir / "scene.ply"
     dense_scene = dense_dir / "scene_dense.mvs"
-    unscoped_dense_scene = dense_dir / "scene_dense_unscoped.mvs"
-    unscoped_dense_cloud = dense_dir / "scene_dense_unscoped.ply"
+    unscoped_dense_cloud = openmvs_unscoped_cloud_path(scan_dir, config)
+    unscoped_dense_scene = unscoped_dense_cloud.with_suffix(".mvs")
     mesh_scene = dense_dir / "scene_mesh.mvs"
     refined_scene = dense_dir / "scene_mesh_refined.mvs"
     mesh_file = dense_dir / "scene_mesh.ply"
@@ -201,47 +207,47 @@ def build_openmvs_commands(scan_dir: Path, config: OpenMVSConfig | None = None) 
             )
         commands.append(densify)
 
-        if config.region_path is not None:
-            region_path = config.region_path.resolve()
-            commands.append(
-                [
-                    config.densify_point_cloud,
-                    str(unscoped_dense_scene),
-                    "--pointcloud-file",
-                    str(unscoped_dense_cloud),
-                    "--crop-roi-file",
-                    str(region_path),
-                    "-o",
-                    str(dense_scene),
-                ]
-            )
-            commands.append(
-                [
-                    config.reconstruct_mesh,
-                    str(unscoped_dense_scene),
-                    "--pointcloud-file",
-                    str(dense_dir / "scene_dense.ply"),
-                    "--import-roi-file",
-                    str(region_path),
-                    "--integrate-only-roi",
-                    "1",
-                    "--crop-to-roi",
-                    "1",
-                    "--roi-border",
-                    "0",
-                    "-o",
-                    str(mesh_scene),
-                ]
-            )
-        else:
-            commands.append(
-                [
-                    config.reconstruct_mesh,
-                    str(dense_scene),
-                    "-o",
-                    str(mesh_scene),
-                ]
-            )
+    if config.region_path is not None:
+        region_path = config.region_path.resolve()
+        commands.append(
+            [
+                config.densify_point_cloud,
+                str(unscoped_dense_scene),
+                "--pointcloud-file",
+                str(unscoped_dense_cloud),
+                "--crop-roi-file",
+                str(region_path),
+                "-o",
+                str(dense_scene),
+            ]
+        )
+        commands.append(
+            [
+                config.reconstruct_mesh,
+                str(unscoped_dense_scene),
+                "--pointcloud-file",
+                str(dense_dir / "scene_dense.ply"),
+                "--import-roi-file",
+                str(region_path),
+                "--integrate-only-roi",
+                "1",
+                "--crop-to-roi",
+                "1",
+                "--roi-border",
+                "0",
+                "-o",
+                str(mesh_scene),
+            ]
+        )
+    elif config.point_cloud_source == "openmvs_densify":
+        commands.append(
+            [
+                config.reconstruct_mesh,
+                str(dense_scene),
+                "-o",
+                str(mesh_scene),
+            ]
+        )
     else:
         commands.append(
             [
@@ -260,7 +266,9 @@ def build_openmvs_commands(scan_dir: Path, config: OpenMVSConfig | None = None) 
 
     # Interface-format native runs may save only the mesh PLY, not a mesh MVS.
     # Keep the calibrated camera scene and pass geometry explicitly at each stage.
-    texture_input_scene = scene if config.point_cloud_source == "colmap_fused" else dense_scene
+    # Cropping to a region writes no scene of its own.
+    crops_or_imports = config.region_path is not None or config.point_cloud_source == "colmap_fused"
+    texture_input_scene = unscoped_dense_scene if crops_or_imports else dense_scene
     texture_input_mesh = mesh_file
     if config.include_refine:
         refine = [config.refine_mesh, str(texture_input_scene), "--mesh-file", str(mesh_file)]
@@ -307,11 +315,33 @@ def run_openmvs_pipeline(scan_dir: Path, config: OpenMVSConfig | None = None) ->
         # InterfaceCOLMAP stores image paths relative to the COLMAP dense
         # workspace. Every later OpenMVS command must resolve those paths from
         # the same directory rather than from the backend process directory.
-        run_command(command, cwd=dense_dir)
+        if command[0] == config.densify_point_cloud and "--pointcloud-file" not in command:
+            _compute_openmvs_depth(command, dense_dir)
+        else:
+            run_command(command, cwd=dense_dir)
         if command[0] == config.texture_mesh:
             write_texture_report(dense_dir / 'scene_textured.obj', dense_dir / 'texture_quality.json')
 
     return dense_dir / "scene_textured.obj"
+
+
+def _compute_openmvs_depth(command: list[str], dense_dir: Path) -> None:
+    # InterfaceCOLMAP also converts depth maps COLMAP may have left. Those are as large
+    # as the photos; OpenMVS works at a smaller size and crashes when it loads them.
+    for depth_map in dense_dir.glob("depth*.dmap"):
+        depth_map.unlink()
+    cloud = Path(command[command.index("-o") + 1]).with_suffix(".ply")
+    try:
+        run_command(command, cwd=dense_dir)
+        points = inspect_ply_point_budget(cloud, hard_limit=sys.maxsize).point_count
+        if points < MINIMUM_DENSE_POINTS:
+            raise PointCloudBudgetError(f"DensifyPointCloud found only {points} points")
+    except subprocess.CalledProcessError as error:
+        raise OpenMVSDepthError(f"{command[0]} stopped with code {error.returncode}") from error
+    except PointCloudBudgetError as error:
+        # Left behind, a nearly empty cloud could be offered as the scan's result.
+        cloud.unlink(missing_ok=True)
+        raise OpenMVSDepthError(str(error)) from error
 
 
 def validate_openmvs_region_capabilities(config: OpenMVSConfig) -> None:
@@ -360,7 +390,15 @@ def openmvs_mesh_input_cloud_path(
     config = config or OpenMVSConfig()
     filename = (
         "scene.ply"
-        if config.point_cloud_source == "colmap_fused"
+        if config.point_cloud_source == "colmap_fused" and config.region_path is None
         else "scene_dense.ply"
+    )
+    return scan_dir.resolve() / "dense" / filename
+
+
+def openmvs_unscoped_cloud_path(scan_dir: Path, config: OpenMVSConfig) -> Path:
+    """Return the whole cloud a reviewed region is cut from."""
+    filename = (
+        "scene.ply" if config.point_cloud_source == "colmap_fused" else "scene_dense_unscoped.ply"
     )
     return scan_dir.resolve() / "dense" / filename

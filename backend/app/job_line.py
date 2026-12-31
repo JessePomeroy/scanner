@@ -65,6 +65,10 @@ class JobLine:
                 self._waiting.remove(scan_id)
             admission_freed.notify_all()
 
+    def is_empty(self) -> bool:
+        with admission_freed:
+            return not self._waiting
+
     def is_first(self, scan_id: str) -> bool:
         with admission_freed:
             return self._waiting[:1] == [scan_id] or scan_id not in self._waiting

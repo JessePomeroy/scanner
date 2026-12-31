@@ -32,7 +32,8 @@ Command-line entry points:
   OpenMVS densification with automatic ROI; the explicit
   `--openmvs-point-cloud-source colmap_fused --scope-mode unbounded` mode skips
   `DensifyPointCloud` and meshes `InterfaceCOLMAP`'s `scene.ply`. That mode
-  fails closed for masks, automatic ROI, or a reviewed region.
+  fails closed for masks or automatic ROI. It is also the only OpenMVS mode
+  that runs COLMAP's own depth steps, which take hours on a large scan.
   Default camera sharing batches decoded resolutions without renaming images
   or mask paths. Dry runs preserve the batch lists; real runs check exact
   COLMAP intake before matching and record registered-image coverage. After

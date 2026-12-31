@@ -213,7 +213,8 @@ automatic `DensifyPointCloud` launch failed because the old runner resolved
 image paths from the backend directory; the runner's dense-workspace `cwd`
 fix is now present. A later retry from the correct dense directory got through
 image preparation and neighbor selection, then failed with OpenMVS CUDA
-`invalid argument (code 1)`.
+`invalid argument (code 1)`: it had loaded COLMAP's depth maps, which are larger
+than the size OpenMVS works at. The backend no longer hands them over.
 
 Manual recovery meshed the 9,343,817-point `InterfaceCOLMAP` `scene.ply`
 directly, yielding 3,652,543 vertices and 7,297,100 faces. Texturing took

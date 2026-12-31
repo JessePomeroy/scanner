@@ -9,7 +9,14 @@ COLMAP/OpenMVS reconstruction:
 4. `colmap image_undistorter`
 5. `colmap patch_match_stereo`
 6. `colmap stereo_fusion`
-7. Optional OpenMVS import, point-cloud selection, meshing, and texturing
+7. Optional OpenMVS import, depth, meshing, and texturing
+
+When OpenMVS follows, it computes its own depth, so the backend and the GPU
+runner skip steps 5 and 6. The backend returns to them by itself if
+`DensifyPointCloud` fails or finds fewer than 10,000 points: it then meshes
+COLMAP's fused cloud, keeps the reviewed region and masks, and records a
+`depth_fallback` step in `metadata/processing.json`. That can add hours. Set
+`SCANNER_COLMAP_DENSE_CLOUD=on` to always run steps 5 and 6 as well.
 
 Install COLMAP/OpenMVS locally before using reconstruction mode. Validation mode
 does not require those native tools.
@@ -58,9 +65,9 @@ The COLMAP/OpenMVS planner defaults to
 `--openmvs-point-cloud-source openmvs_densify --scope-mode auto_roi`. The
 explicit `colmap_fused` mode still runs COLMAP dense fusion, then has
 `InterfaceCOLMAP` import `dense/fused.ply` as its view-aware `dense/scene.ply`.
-It skips `DensifyPointCloud` and passes `scene.ply` to `ReconstructMesh`. This
-mode fails closed when automatic ROI, OpenMVS masks, or a reviewed region would
-be needed; those scope paths are not yet implemented for the imported cloud.
+It skips `DensifyPointCloud` and passes `scene.ply` to `ReconstructMesh`. The
+command-line runners fail closed when automatic ROI or OpenMVS masks would be
+needed; only the backend's fallback applies masks to this cloud.
 Every planned OpenMVS command includes the dense workspace as its explicit
 `--working-folder`, so relative image references remain correct when a command
 is executed from a benchmark wrapper or another caller directory. The same
@@ -70,7 +77,10 @@ The July benchmark established a manual version of that recovery route: CUDA
 COLMAP completed, a correct-working-directory OpenMVS densification retry hit a
 CUDA invalid-argument failure, and direct meshing/texturing of the imported
 cloud produced a 3,652,543-vertex, 7,297,100-face OBJ with two 8192-pixel
-texture atlases. The automated path still needs a real benchmark rerun; GLB and
+texture atlases. The failure came from COLMAP's depth maps: `InterfaceCOLMAP`
+converts them at full photo size, and `DensifyPointCloud`, working at half that
+size, loads them without checking. The backend now removes them first. The
+automated path still needs a real benchmark rerun; GLB and
 Gaussian deliverables are not yet complete.
 
 The Meshroom planner is the safer AliceVision route because Meshroom owns the

@@ -255,6 +255,10 @@ def discover_standard_output_paths(scan_root: Path) -> dict[str, str]:
         except (ArtifactUnavailableError, UnsafeArtifactPathError):
             continue
         os.close(descriptor)
+        # A Scene scan without a fused cloud publishes OpenMVS's cloud under this name.
+        openmvs_cloud = Path("dense/scene_dense.ply")
+        if cloud == sparse_cloud and (resolved_root / openmvs_cloud).is_file():
+            cloud = openmvs_cloud
         candidates.append(("colmap_output", cloud))
         break
 

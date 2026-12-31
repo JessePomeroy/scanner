@@ -32,6 +32,14 @@ Behaviour worth knowing:
 - Only one heavy job runs at a time. A job that has its box waits for the
   computer and starts by itself, including after a backend restart. A job
   waiting for its box also survives a restart.
+- With `SCANNER_EARLY_START=on`, an idle computer does steps 2 to 5 for a scan
+  that still waits for its box, in a hidden `.early` folder of its workspace.
+  The job record does not change, and the box joins whatever step is running.
+  Any other job stops this work at once. A scan is prepared once per backend
+  start, only within a day of its upload and only with 20 GB of disk free, so a
+  box that is never drawn costs little. If the work failed, was stopped, or was
+  made for the other quality, the job does every step itself. The scan's
+  `metadata/processing.json` says which under `early_start`.
 - Progress arrives in the job `message` as `Step N of 9: ...`.
 - If the Blender files cannot be made, the job still completes with the OBJ
   bundle and its message says so.
@@ -498,9 +506,8 @@ scan package. Neither mode modifies the original ZIP.
 
 `InterfaceCOLMAP` imports COLMAP's `dense/fused.ply` as the view-aware
 `dense/scene.ply`; this option skips `DensifyPointCloud` and passes `scene.ply`
-to `ReconstructMesh`. It intentionally fails closed if automatic ROI, masks, or
-a reviewed reconstruction region would be required, because those paths are
-not yet supported with this source.
+to `ReconstructMesh`. It intentionally fails closed if automatic ROI or masks
+would be required.
 
 The helper directory retains its historical `scripts/wsl/` name for
 compatibility, but native CachyOS is now the primary target. The setup script
@@ -564,6 +571,10 @@ rejects traversal, symlinks, and multi-link files, serves only
 manifest-published outputs, and never exposes raw server paths as download
 instructions. File responses stream from the already-authorized no-follow file
 descriptor rather than reopening a validated pathname.
+
+`colmap_output` in a Scene scan's outputs is COLMAP's `fused.ply` when that was
+made and otherwise OpenMVS's `scene_dense.ply`. The list shows a shared cloud
+once, as `openmvs_dense_point_cloud`.
 
 `openmvs_dense_point_cloud` lists `scene_dense_preview.ply`, a sample of at most
 120,000 points that the iPhone app can open. For the full cloud, request

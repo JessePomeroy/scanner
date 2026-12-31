@@ -131,6 +131,11 @@ class Reservation:
             _freed_count += 1
             admission_freed.notify_all()
 
+    def share(self) -> Reservation:
+        """A second admission on the same lock, for a thread doing another part of the
+        same job. The next job is admitted when both are closed."""
+        return Reservation(os.dup(self._fd))
+
     @contextmanager
     def activate(self) -> Iterator[None]:
         with self._mutex:
