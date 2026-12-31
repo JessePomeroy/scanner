@@ -5,11 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import struct
 import tempfile
 from typing import BinaryIO, Iterator
+
+import numpy as np
 
 from app.reconstruction_region import ReconstructionRegion
 
@@ -80,18 +83,22 @@ def verify_point_cloud_in_region(
     """Stream an ASCII or binary PLY and prove every vertex lies in the OBB."""
     if path.is_symlink() or not path.is_file():
         raise ReconstructionRegionApplicationError(f"Point cloud is missing or unsafe: {path}")
-    count = 0
-    outside = 0
     rotation = _quaternion_matrix(region.orientation_xyzw)
-    for point in _iter_ply_vertices(path, point_hard_limit=point_hard_limit):
-        count += 1
-        if not _point_is_in_region(
-            point,
-            region,
-            rotation=rotation,
-            tolerance=tolerance,
-        ):
-            outside += 1
+    counts = _count_binary_vertices(path, region, rotation, tolerance, point_hard_limit)
+    if counts is None:
+        count = 0
+        outside = 0
+        for point in _iter_ply_vertices(path, point_hard_limit=point_hard_limit):
+            count += 1
+            if not _point_is_in_region(
+                point,
+                region,
+                rotation=rotation,
+                tolerance=tolerance,
+            ):
+                outside += 1
+    else:
+        count, outside = counts
     if count == 0:
         raise ReconstructionRegionApplicationError(f"Point cloud contains no vertices: {path}")
     if outside:
@@ -155,30 +162,170 @@ _INTEGER_SCALARS = {
 }
 
 
+# Vertices checked together, so a huge cloud needs little memory.
+_BLOCK_VERTICES = 1 << 18
+
+
+def _count_binary_vertices(
+    path: Path,
+    region: ReconstructionRegion,
+    rotation: tuple[tuple[float, ...], ...],
+    tolerance: float,
+    point_hard_limit: int,
+) -> tuple[int, int] | None:
+    """Count all and outside vertices of a sound binary PLY, many at a time.
+
+    Returns None for ASCII, damaged and unusual files. ``_iter_ply_vertices``
+    reads those one value at a time and names what is wrong.
+    """
+    with path.open("rb") as file:
+        fmt, elements = _read_ply_header(file, path, point_hard_limit)
+        if fmt == "ascii":
+            return None
+        endian = "<" if fmt == "binary_little_endian" else ">"
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _count_mapped_vertices(
+                data, file.tell(), elements, endian, region, rotation, tolerance
+            )
+
+
+def _count_mapped_vertices(
+    data: mmap.mmap, position: int, elements, endian: str,
+    region: ReconstructionRegion, rotation: tuple[tuple[float, ...], ...], tolerance: float,
+) -> tuple[int, int] | None:
+    total = outside = 0
+    for name, count, properties in elements:
+        layout = _record_layout(properties, endian)
+        if layout is None:
+            return None
+        columns, lists, tail = layout
+        if name == "vertex" and not all(axis in columns for axis in "xyz"):
+            return None
+        for block in range(0, count, _BLOCK_VERTICES):
+            size = min(count - block, _BLOCK_VERTICES)
+            try:
+                starts, position = _record_starts(data, position, size, lists, tail)
+            except IndexError:
+                return None
+            if position > len(data):
+                return None
+            if name != "vertex":
+                continue
+            points = np.empty((size, 3), np.float64)
+            for axis, column in enumerate("xyz"):
+                offset, scalar = columns[column]
+                # Copies, because the map cannot close while an array points into it.
+                values = np.frombuffer(data, np.uint8)[
+                    starts[:, None] + np.arange(offset, offset + scalar.itemsize)
+                ]
+                points[:, axis] = values.view(scalar)[:, 0]
+            if not np.isfinite(points).all():
+                return None
+            total += size
+            outside += _count_outside(points, region, rotation, tolerance)
+    return total, outside
+
+
+def _record_layout(properties, endian: str):
+    """Return fixed-place columns, steps to each list, and bytes after the last list."""
+    columns: dict[str, tuple[int, np.dtype]] = {}
+    lists: list[tuple[int, int]] = []
+    skip = 0
+    for prop in properties:
+        scalar = np.dtype(endian + _SCALARS[prop[-2]])
+        if prop[0] == "list":
+            if _SCALARS[prop[1]] != "B":
+                return None
+            lists.append((skip, scalar.itemsize))
+            skip = 0
+        else:
+            # Behind a list, a column moves from record to record.
+            if not lists:
+                columns.setdefault(prop[-1], (skip, scalar))
+            skip += scalar.itemsize
+    return columns, lists, skip
+
+
+def _record_starts(
+    data: mmap.mmap, position: int, count: int, lists: list[tuple[int, int]], tail: int,
+) -> tuple[np.ndarray, int]:
+    """Return where each record starts and where the last one ends."""
+    # Most files repeat one record size: no lists at all, or only triangles.
+    first = position
+    places = []
+    for skip, item in lists:
+        first += skip
+        places.append(first)
+        first += 1 + data[first] * item
+    stride = first + tail - position
+    end = position + stride * count
+    if end <= len(data) and all(
+        data[place:end:stride].count(data[place]) == count for place in places
+    ):
+        return np.arange(count) * stride + position, end
+
+    starts = np.empty(count, np.int64)
+    for index in range(count):
+        starts[index] = position
+        for skip, item in lists:
+            position += skip
+            position += 1 + data[position] * item
+        position += tail
+    return starts, position
+
+
+def _count_outside(
+    points: np.ndarray,
+    region: ReconstructionRegion,
+    rotation: tuple[tuple[float, ...], ...],
+    tolerance: float,
+) -> int:
+    with np.errstate(all="ignore"):
+        delta = points - np.array(region.center)
+        local = np.abs(sum(
+            np.multiply.outer(delta[:, row], rotation[row]) for row in range(3)
+        ))
+        limit = np.array(region.extents) / 2 + tolerance
+        # Far more than the last digits in which this sum and Python's can differ.
+        margin = np.abs(delta).sum(axis=1, keepdims=True) * 1e-12
+        inside = (local <= limit - margin).all(axis=1)
+        outside = (local > limit + margin).any(axis=1)
+    # Vertices on the border get the exact check.
+    return int(outside.sum()) + sum(
+        not _point_is_in_region(tuple(point), region, rotation=rotation, tolerance=tolerance)
+        for point in points[~(inside | outside)].tolist()
+    )
+
+
+def _read_ply_header(file: BinaryIO, path: Path, point_hard_limit: int):
+    header = []
+    header_bytes = 0
+    while True:
+        line = file.readline()
+        header_bytes += len(line)
+        if not line or header_bytes > 64 * 1024:
+            raise ReconstructionRegionApplicationError(f"Invalid PLY header: {path}")
+        try:
+            text = line.decode("ascii").strip()
+        except UnicodeDecodeError as error:
+            raise ReconstructionRegionApplicationError(f"Invalid PLY header: {path}") from error
+        header.append(text)
+        if text == "end_header":
+            break
+    if not header or header[0] != "ply":
+        raise ReconstructionRegionApplicationError(f"Invalid PLY signature: {path}")
+    fmt, elements = _parse_ply_header(header, path)
+    vertex_count = next((count for name, count, _ in elements if name == "vertex"), 0)
+    if vertex_count > point_hard_limit:
+        raise ReconstructionRegionApplicationError(
+            f"PLY vertex count {vertex_count} exceeds hard limit {point_hard_limit}"
+        )
+    return fmt, elements
+
+
 def _iter_ply_vertices(path: Path, *, point_hard_limit: int) -> Iterator[tuple[float, float, float]]:
     with path.open("rb") as file:
-        header = []
-        header_bytes = 0
-        while True:
-            line = file.readline()
-            header_bytes += len(line)
-            if not line or header_bytes > 64 * 1024:
-                raise ReconstructionRegionApplicationError(f"Invalid PLY header: {path}")
-            try:
-                text = line.decode("ascii").strip()
-            except UnicodeDecodeError as error:
-                raise ReconstructionRegionApplicationError(f"Invalid PLY header: {path}") from error
-            header.append(text)
-            if text == "end_header":
-                break
-        if not header or header[0] != "ply":
-            raise ReconstructionRegionApplicationError(f"Invalid PLY signature: {path}")
-        fmt, elements = _parse_ply_header(header, path)
-        vertex_count = next((count for name, count, _ in elements if name == "vertex"), 0)
-        if vertex_count > point_hard_limit:
-            raise ReconstructionRegionApplicationError(
-                f"PLY vertex count {vertex_count} exceeds hard limit {point_hard_limit}"
-            )
+        fmt, elements = _read_ply_header(file, path, point_hard_limit)
         if fmt == "ascii":
             yield from _iter_ascii_elements(file, elements, path)
         else:

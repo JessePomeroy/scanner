@@ -27,9 +27,14 @@ def isolated_heavy_work():
                 yield
 
 
+# Only reached when something hangs. Jobs flush many small files, and on a busy
+# disk each of those can take seconds.
+PATIENCE_SECONDS = 120
+
+
 def finish_object_jobs():
     """Wait for the jobs the backend started on their own threads."""
     for thread in threading.enumerate():
         if thread.name.startswith('object-job-'):
-            thread.join(20)
+            thread.join(PATIENCE_SECONDS)
             assert not thread.is_alive(), thread.name

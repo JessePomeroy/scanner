@@ -3239,11 +3239,11 @@ class BackendTests(ScanFixtureMixin, unittest.TestCase):
                 nonlocal terminal_write_failed
                 if values["status"] == "failed" and not terminal_write_failed:
                     terminal_write_failed = True
-                    raise OSError("injected status write failure")
+                    raise KeyboardInterrupt  # The backend is stopped right here.
                 return original_update(scan_id, **values)
 
             store.update = fail_first_terminal_update
-            with self.assertRaises(OSError):
+            with self.assertRaises(KeyboardInterrupt):
                 reconcile_interrupted_jobs(
                     store,
                     processing_dir=processing_dir,

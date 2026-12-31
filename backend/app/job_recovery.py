@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+import logging
 from pathlib import Path
 import shutil
 
 from app.artifacts import discover_standard_output_paths
 from app.jobs import JobStore
+from app.object_box import load_object_box_checkpoint
 from app.scan_validator import find_scan_root, validate_scan_package
-from app.schemas import JobRecord, JobStatus
+from app.schemas import JobRecord, JobStage, JobStatus
 
 
+# The server's own logger, so these reach the service log.
+_log = logging.getLogger("uvicorn.error")
 _INTERRUPTED_WORKSPACE_OUTPUT = "interrupted_workspace"
 _STANDARD_RESULT_OUTPUTS = {"colmap_output", "openmvs_dense_point_cloud", "scan_report", "textured_mesh"}
 
@@ -31,60 +35,107 @@ def reconcile_interrupted_jobs(
     """
     reconciled: list[JobRecord] = []
     for record in jobs.list_active():
-        processing_path = processing_dir / record.scan_id
-        completed_path = completed_dir / record.scan_id
+        try:
+            reconciled.append(_reconcile(
+                jobs, record, processing_dir=processing_dir, completed_dir=completed_dir,
+                failed_dir=failed_dir, queued=queued,
+            ))
+        except Exception as error:
+            # One scan that cannot be recovered must not keep the service from starting.
+            _log.warning("Scan %s could not be recovered: %s", record.scan_id, error)
+            try:
+                reconciled.append(_give_up(jobs, record.scan_id, error))
+            except Exception as update_error:
+                _log.warning("Scan %s could not be marked as failed: %s", record.scan_id, update_error)
+    return reconciled
 
-        if completed_path.is_dir():
-            if processing_path.exists():
-                record, _ = _preserve_processing_workspace(
-                    jobs,
-                    record,
-                    processing_path,
-                    failed_dir,
-                )
-            reconciled.append(_recover_completed_job(jobs, record, completed_path))
-            continue
 
-        if record.scan_id in queued and processing_path.is_dir():
-            reconciled.append(record)
-            continue
+def _give_up(jobs: JobStore, scan_id: str, error: Exception) -> JobRecord:
+    """End the job where it is, so it can be seen and deleted; no files are touched."""
+    outputs = dict(jobs.read(scan_id).outputs)
+    moved = outputs.pop(_INTERRUPTED_WORKSPACE_OUTPUT, None)
+    if moved is not None and Path(moved).is_dir():
+        outputs["package_dir"] = moved
+    return jobs.update(
+        scan_id, status="failed", outputs=outputs,
+        message=f"Backend restarted before the job finished, and it could not be recovered: {error}",
+    )
 
-        if record.stage in {"awaiting_box", "awaiting_masks", "awaiting_scope"} and processing_path.is_dir():
-            # These are durable user-review checkpoints, not interrupted
-            # background command. Leave its workspace in place for resume.
-            reconciled.append(record)
-            continue
 
-        failed_path = _recorded_interrupted_workspace(record, failed_dir)
+def rebuild_damaged_records(jobs: JobStore, *, processing_dir: Path, completed_dir: Path) -> list[str]:
+    """Give scans whose record is unreadable a new one, so they are not lost from every list.
+
+    Call before anything reads the records. Reconciling then treats them like any
+    other interrupted job: queued ones run, paused ones wait, the rest are preserved.
+    """
+    def stage_of(scan_id: str) -> JobStage:
+        if (completed_dir / scan_id).is_dir():
+            return "exporting"  # Files move there only once a scan has finished.
+        try:
+            load_object_box_checkpoint(find_scan_root(processing_dir / scan_id))
+            return "awaiting_box"
+        except (OSError, ValueError):
+            return "reconstructing"
+
+    return jobs.replace_damaged(stage_of)
+
+
+def _reconcile(
+    jobs: JobStore,
+    record: JobRecord,
+    *,
+    processing_dir: Path,
+    completed_dir: Path,
+    failed_dir: Path,
+    queued: Collection[str],
+) -> JobRecord:
+    processing_path = processing_dir / record.scan_id
+    completed_path = completed_dir / record.scan_id
+
+    if completed_path.is_dir():
         if processing_path.exists():
-            record, failed_path = _preserve_processing_workspace(
+            record, _ = _preserve_processing_workspace(
                 jobs,
                 record,
                 processing_path,
                 failed_dir,
             )
-        elif failed_path is None:
-            existing_failed_path = failed_dir / record.scan_id
-            if existing_failed_path.is_dir():
-                failed_path = existing_failed_path
+        return _recover_completed_job(jobs, record, completed_path)
 
-        outputs = dict(record.outputs)
-        outputs.pop(_INTERRUPTED_WORKSPACE_OUTPUT, None)
-        if failed_path is not None and failed_path.is_dir():
-            outputs["package_dir"] = str(failed_path)
-        reconciled.append(
-            jobs.update(
-                record.scan_id,
-                status="failed",
-                message=(
-                    "Backend restarted before the job finished. "
-                    "Partial data was preserved; submit the scan again to retry."
-                ),
-                outputs=outputs,
-            )
+    if record.scan_id in queued and processing_path.is_dir():
+        return record
+
+    if record.stage in {"awaiting_box", "awaiting_masks", "awaiting_scope"} and processing_path.is_dir():
+        # These are durable user-review checkpoints, not interrupted
+        # background command. Leave its workspace in place for resume.
+        return record
+
+    failed_path = _recorded_interrupted_workspace(record, failed_dir)
+    if processing_path.exists():
+        record, failed_path = _preserve_processing_workspace(
+            jobs,
+            record,
+            processing_path,
+            failed_dir,
         )
+    elif failed_path is None:
+        existing_failed_path = failed_dir / record.scan_id
+        if existing_failed_path.is_dir():
+            failed_path = existing_failed_path
 
-    return reconciled
+    outputs = dict(record.outputs)
+    outputs.pop(_INTERRUPTED_WORKSPACE_OUTPUT, None)
+    if failed_path is not None and failed_path.is_dir():
+        outputs["package_dir"] = str(failed_path)
+    return jobs.update(
+        record.scan_id,
+        status="failed",
+        message=(
+            "Backend restarted before the job finished. "
+            "Partial data was preserved; submit the scan again to retry."
+        ),
+        outputs=outputs,
+    )
 
 
 def _recover_completed_job(
