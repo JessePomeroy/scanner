@@ -146,13 +146,16 @@ Run it again after a system upgrade replaces OpenCV, OpenImageIO or libjxl. Unti
 then every command that used the old version stops with `error while loading
 shared libraries`, and each new model fails.
 
-The script applies two OpenMVS patches from `scripts/toolchain`:
+The script applies three OpenMVS patches from `scripts/toolchain`:
 
 - `openmvs-2.4.0-opencv5.patch` lets 2.4.0 compile with OpenCV 5 and Boost 1.89
   or newer.
 - `openmvs-2.4.0-fast-coloring.patch` speeds up how `TextureMesh` picks a photo
   for each face. Results match the original up to the order in which threads add
   numbers; with one thread they are the same files.
+- `openmvs-2.4.0-fusion-low-memory.patch` stops `DensifyPointCloud` from crashing
+  while it merges depth maps when free memory is just above the 8% of RAM it
+  keeps in reserve. With more free memory the output is unchanged.
 
 Do not install neural packages into CachyOS's system Python, and do not
 unattendedly install changing AUR recipes. The current Arch CUDA package can be
