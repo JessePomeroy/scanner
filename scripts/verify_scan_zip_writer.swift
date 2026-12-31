@@ -58,7 +58,7 @@ struct VerifyScanZipWriter {
             forImagePath: "images/frame_000001.jpg",
             in: scanDirectory
         )
-        assert(maskURL.lastPathComponent == "frame_000001.jpg.png")
+        precondition(maskURL.lastPathComponent == "frame_000001.jpg.png")
         do {
             _ = try writer.saveCaptureMask(
                 maskData + Data([0x02]),
@@ -67,19 +67,19 @@ struct VerifyScanZipWriter {
             )
             assertionFailure("Expected an existing capture mask to reject overwrite")
         } catch ScanPackageWriterError.captureMaskAlreadyExists(let existingURL) {
-            assert(existingURL == maskURL)
+            precondition(existingURL == maskURL)
         }
         let storedMaskData = try Data(contentsOf: maskURL)
-        assert(storedMaskData == maskData)
+        precondition(storedMaskData == maskData)
         let authoringURL = try writer.saveMaskAuthoringPlan(
             MaskAuthoringFixture(),
             in: scanDirectory
         )
-        assert(authoringURL.lastPathComponent == "mask_authoring.json")
+        precondition(authoringURL.lastPathComponent == "mask_authoring.json")
         let authoringObject = try JSONSerialization.jsonObject(
             with: Data(contentsOf: authoringURL)
         ) as? [String: Any]
-        assert(authoringObject?["schema_version"] as? String == "1.0")
+        precondition(authoringObject?["schema_version"] as? String == "1.0")
 
         var largeData = Data()
         for index in 0..<(2 * 1024 * 1024 + 17) {

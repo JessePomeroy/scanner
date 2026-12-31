@@ -28,8 +28,8 @@ struct VerifyCaptureMaskMapper {
             imageWidth: 1440,
             imageHeight: 1920
         )
-        assert(tallPreview[0].x > 0)
-        assert(tallPreview[1].x < 1)
+        precondition(tallPreview[0].x > 0)
+        precondition(tallPreview[1].x < 1)
         assertClose(tallPreview[0].y, 0)
         assertClose(tallPreview[2].y, 1)
 
@@ -149,6 +149,6 @@ struct VerifyCaptureMaskMapper {
         _ expected: Double,
         tolerance: Double = 0.000_001
     ) {
-        assert(abs(actual - expected) <= tolerance, "\(actual) != \(expected)")
+        precondition(abs(actual - expected) <= tolerance, "\(actual) != \(expected)")
     }
 }

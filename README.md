@@ -91,6 +91,7 @@ a half times the triangles) and **Also make a retro low-poly version** (a separa
 ## Getting the app onto the phone
 
 With a Mac: open `ios/ScannerApp.xcodeproj` in Xcode and run it on the phone.
+The phone always gets optimized code; use the simulator to step through it.
 
 Without a Mac: GitHub builds it. Every pull request that touches `ios/` is
 compiled and checked on a hosted Mac (`.github/workflows/ios-build.yml`).
