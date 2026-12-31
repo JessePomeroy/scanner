@@ -32,6 +32,8 @@ extension ScanUploading {
 
 protocol ScanUploadTransport {
     func upload(for request: URLRequest, fromFile bodyURL: URL) async throws -> (Data, URLResponse)
+    /// Without a body for a plain GET, which cannot have one.
+    func send(_ request: URLRequest, body: Data?) async throws -> (Data, URLResponse)
 }
 
 enum ScanUploadClientError: LocalizedError, Equatable {
@@ -64,14 +66,20 @@ enum ScanUploadClientError: LocalizedError, Equatable {
 }
 
 struct URLSessionScanUploadTransport: ScanUploadTransport {
-    private let session: URLSession
-
-    init(session: URLSession = .shared) {
-        self.session = session
-    }
+    /// The shared session keeps every part it has sent in memory. One without a cache does not.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
 
     func upload(for request: URLRequest, fromFile bodyURL: URL) async throws -> (Data, URLResponse) {
-        try await session.upload(for: request, fromFile: bodyURL)
+        try await Self.session.upload(for: request, fromFile: bodyURL)
+    }
+
+    func send(_ request: URLRequest, body: Data?) async throws -> (Data, URLResponse) {
+        guard let body else { return try await Self.session.data(for: request) }
+        return try await Self.session.upload(for: request, from: body)
     }
 }
 
@@ -101,10 +109,17 @@ private enum ScanUploadHousekeeping {
 
 struct HTTPScanUploadClient: ScanUploading {
     private let transport: ScanUploadTransport
+    private let retryDelay: @Sendable (Int) async throws -> Void
 
-    init(transport: ScanUploadTransport = URLSessionScanUploadTransport()) {
+    init(
+        transport: ScanUploadTransport = URLSessionScanUploadTransport(),
+        retryDelay: @escaping @Sendable (Int) async throws -> Void = { failures in
+            try await Task.sleep(for: .seconds(min(1 << min(failures, 4), 10)))
+        }
+    ) {
         ScanUploadHousekeeping.removeAbandonedBodies()
         self.transport = transport
+        self.retryDelay = retryDelay
     }
 
     func uploadScan(
@@ -131,6 +146,18 @@ struct HTTPScanUploadClient: ScanUploading {
         guard let endpoint = endpointComponents.url else {
             throw ReconstructionJobClientError.invalidBaseURL
         }
+
+        if let job = try await ResumableScanUpload(
+            archiveURL: archiveURL,
+            uploadsURL: ReconstructionBackendEndpoint.uploadsURL(baseURL: baseURL),
+            scansURL: scansEndpoint,
+            options: endpointComponents.queryItems ?? [],
+            transport: transport,
+            retryDelay: retryDelay
+        ).run() {
+            return job
+        }
+        // Every backend takes the whole ZIP in one request.
         let boundary = "ScannerBoundary-\(UUID().uuidString)"
 
         let multipart: MultipartFormUpload
@@ -208,6 +235,280 @@ struct HTTPScanUploadClient: ScanUploading {
         }
         guard values.isRegularFile == true else {
             throw ScanUploadClientError.archiveNotFound
+        }
+    }
+}
+
+/// Sends the scan ZIP in parts. After a lost connection it goes on from the last byte
+/// the computer stored, so locking the phone or leaving Wi-Fi does not start it over.
+///
+/// If the computer answers in a way the app cannot use, the ZIP goes in one request instead,
+/// but only once it is certain that the parts have not become a scan.
+private struct ResumableScanUpload {
+    let archiveURL: URL
+    let uploadsURL: URL
+    let scansURL: URL
+    let options: [URLQueryItem]
+    let transport: ScanUploadTransport
+    let retryDelay: @Sendable (Int) async throws -> Void
+
+    private static let partSize = 8 * 1024 * 1024
+    /// About five minutes without one more byte stored. Time asleep does not count.
+    private static let maximumLostConnections = 30
+    /// A computer that is in reach and still takes nothing this often will not take the rest.
+    private static let maximumRefusals = 8
+    private static let maximumReopenings = 3
+
+    private struct Opened: Decodable {
+        let id: String
+
+        enum CodingKeys: String, CodingKey {
+            case id = "upload_id"
+        }
+    }
+
+    private struct Stored: Decodable {
+        let offset: UInt64
+    }
+
+    /// Returns nil when the ZIP has to be sent in one request.
+    func run() async throws -> ReconstructionJob? {
+        let archive: FileHandle
+        let size: UInt64
+        do {
+            archive = try FileHandle(forReadingFrom: archiveURL)
+            size = try archive.seekToEnd()
+        } catch {
+            throw ScanUploadClientError.archiveNotFound
+        }
+        defer { try? archive.close() }
+
+        // Without an open upload, an unreachable or full backend is reported at once.
+        guard var uploadID = try await open(size: size) else { return nil }
+        var offset: UInt64 = 0
+        var furthest: UInt64 = 0
+        var needsOffset = false
+        var isGone = false
+        var mayBeScan = false
+        var lostConnections = 0
+        var refusals = 0
+        var reopenings = 0
+
+        func advance(to stored: UInt64) {
+            offset = stored
+            guard stored > furthest else { return }
+            furthest = stored
+            lostConnections = 0
+            refusals = 0
+        }
+
+        while true {
+            do {
+                if isGone {
+                    guard reopenings < Self.maximumReopenings,
+                          let reopened = try await open(size: size) else { return nil }
+                    reopenings += 1
+                    uploadID = reopened
+                    (offset, furthest) = (0, 0)
+                    (isGone, needsOffset) = (false, false)
+                }
+                if needsOffset {
+                    let stored = try await storedOffset(of: uploadID, size: size)
+                    needsOffset = false
+                    refusals += 1
+                    advance(to: stored)
+                }
+                while offset < size {
+                    advance(to: try await send(partOf: archive, from: offset, to: uploadID))
+                }
+                mayBeScan = true
+                return try await request("POST", uploadsURL, "\(uploadID)/finish", timeout: 120)
+            } catch {
+                if Task.isCancelled {
+                    await discard(uploadID)
+                    throw CancellationError()
+                }
+                let reaction = Self.reaction(to: error)
+                switch reaction {
+                case .report:
+                    throw error
+                case .goOn:
+                    guard lostConnections < Self.maximumLostConnections else { throw error }
+                    lostConnections += 1
+                    // A finish whose answer was lost is only repeated: the scan may exist by now.
+                    if offset < size { needsOffset = true }
+                case .askForOffset:
+                    isGone = needsOffset && error as? ScanUploadClientError == .httpStatus(404)
+                    refusals += 1
+                    needsOffset = true
+                case .useOneRequest:
+                    break
+                }
+
+                let givesUp = reaction == .useOneRequest || refusals > Self.maximumRefusals
+                if givesUp || isGone {
+                    if mayBeScan {
+                        if let job = try await scan(from: uploadID, or: error) { return job }
+                        mayBeScan = false
+                    } else if givesUp {
+                        await discard(uploadID)
+                    }
+                    if givesUp { return nil }
+                }
+
+                do {
+                    try await retryDelay(max(lostConnections, refusals) - 1)
+                } catch {
+                    await discard(uploadID)
+                    throw CancellationError()
+                }
+            }
+        }
+    }
+
+    /// Returns nil when the backend has no resumable uploads, or none the app can use.
+    private func open(size: UInt64) async throws -> String? {
+        do {
+            let opened: Opened = try await request(
+                "POST",
+                uploadsURL,
+                nil,
+                query: [URLQueryItem(name: "size", value: String(size))] + options
+            )
+            return opened.id
+        } catch {
+            switch Self.reaction(to: error) {
+            case .goOn, .report: throw error
+            case .askForOffset, .useOneRequest: return nil
+            }
+        }
+    }
+
+    private func storedOffset(of uploadID: String, size: UInt64) async throws -> UInt64 {
+        let stored: Stored = try await request("POST", uploadsURL, "\(uploadID)/resume")
+        guard stored.offset <= size else { throw ScanUploadClientError.invalidPayload }
+        return stored.offset
+    }
+
+    private func send(
+        partOf archive: FileHandle,
+        from offset: UInt64,
+        to uploadID: String
+    ) async throws -> UInt64 {
+        let part = try autoreleasepool {
+            try archive.seek(toOffset: offset)
+            return try archive.read(upToCount: Self.partSize) ?? Data()
+        }
+        guard !part.isEmpty else { throw ScanUploadClientError.archiveNotFound }
+        let stored: Stored = try await request(
+            "PATCH",
+            uploadsURL,
+            uploadID,
+            query: [URLQueryItem(name: "offset", value: String(offset))],
+            body: part
+        )
+        guard (offset...offset + UInt64(part.count)).contains(stored.offset) else {
+            throw ScanUploadClientError.invalidPayload
+        }
+        // The computer stops waiting for a phone that fell asleep and keeps what it has.
+        guard stored.offset > offset else { throw URLError(.networkConnectionLost) }
+        return stored.offset
+    }
+
+    /// The scan this upload became, or nil once it is certain that there is none.
+    /// Otherwise throws `reason`: an error message is better than the same scan twice.
+    private func scan(from uploadID: String, or reason: Error) async throws -> ReconstructionJob? {
+        var lostConnections = 0
+        while true {
+            do {
+                // The computer refuses to delete an upload that has become a scan, and a
+                // deleted one can no longer become one.
+                var isDeleted = false
+                do {
+                    let answer: [String: String] = try await request("DELETE", uploadsURL, uploadID)
+                    isDeleted = answer["deleted"] == uploadID
+                } catch ScanUploadClientError.httpStatus(404) {
+                    isDeleted = true
+                } catch where Self.reaction(to: error) != .goOn {
+                    // The scan itself may still answer.
+                }
+                do {
+                    return try await request("GET", scansURL, uploadID, body: nil)
+                } catch ScanUploadClientError.httpStatus(404) where isDeleted {
+                    return nil
+                }
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                guard Self.reaction(to: error) == .goOn,
+                      lostConnections < Self.maximumLostConnections else { throw reason }
+                try await retryDelay(lostConnections)
+                lostConnections += 1
+            }
+        }
+    }
+
+    private func request<Answer: Decodable>(
+        _ method: String,
+        _ baseURL: URL,
+        _ path: String?,
+        query: [URLQueryItem] = [],
+        body: Data? = Data(),
+        timeout: TimeInterval = 60
+    ) async throws -> Answer {
+        let url = path.map { baseURL.appendingPathComponent($0, isDirectory: false) } ?? baseURL
+        var request = URLRequest(url: query.isEmpty ? url : url.appending(queryItems: query))
+        request.httpMethod = method
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if body != nil {
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        }
+
+        let (data, response) = try await transport.send(request, body: body)
+        guard let response = response as? HTTPURLResponse else {
+            throw ScanUploadClientError.invalidResponse
+        }
+        guard (200...299).contains(response.statusCode) else {
+            throw ScanUploadClientError.httpStatus(response.statusCode)
+        }
+        do {
+            return try JSONDecoder().decode(Answer.self, from: data)
+        } catch {
+            throw ScanUploadClientError.invalidPayload
+        }
+    }
+
+    /// Frees the computer's disk at once; without this it does so itself after a day.
+    private func discard(_ uploadID: String) async {
+        await Task {
+            let _: [String: String]? = try? await request("DELETE", uploadsURL, uploadID, timeout: 5)
+        }.value
+    }
+
+    private enum Reaction {
+        case goOn
+        case askForOffset
+        case useOneRequest
+        case report
+    }
+
+    private static func reaction(to error: Error) -> Reaction {
+        switch error {
+        case URLError.badServerResponse, URLError.cannotParseResponse:
+            return .useOneRequest
+        case is URLError, ScanUploadClientError.httpStatus(502),
+             ScanUploadClientError.httpStatus(503), ScanUploadClientError.httpStatus(504):
+            return .goOn
+        case ScanUploadClientError.httpStatus(404), ScanUploadClientError.httpStatus(409):
+            return .askForOffset
+        case ScanUploadClientError.httpStatus(507):
+            return .report
+        case ScanUploadClientError.httpStatus, ScanUploadClientError.invalidPayload,
+             ScanUploadClientError.invalidResponse:
+            return .useOneRequest
+        default:
+            return .report
         }
     }
 }

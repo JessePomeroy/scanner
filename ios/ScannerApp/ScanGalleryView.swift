@@ -8,9 +8,13 @@ struct ScanGalleryView: View {
     @State private var maskEditorURL: URL?
     @State private var deletionError: String?
 
+    private static let autoLockPause = AutoLockPause {
+        UIApplication.shared.isIdleTimerDisabled = $0
+    }
+
     init(uploadClient: ScanUploading = HTTPScanUploadClient()) {
         _uploadStore = StateObject(
-            wrappedValue: ScanUploadStore(client: uploadClient)
+            wrappedValue: ScanUploadStore(client: uploadClient, autoLockPause: Self.autoLockPause)
         )
     }
 

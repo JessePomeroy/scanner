@@ -13,15 +13,38 @@ struct ScanUploadNotice: Identifiable {
     let message: String
 }
 
+/// Keeps the phone from locking itself until the last piece of work that needs it has ended.
+@MainActor
+final class AutoLockPause {
+    private let setPaused: @MainActor (Bool) -> Void
+    private var workCount = 0
+
+    init(setPaused: @escaping @MainActor (Bool) -> Void) {
+        self.setPaused = setPaused
+    }
+
+    func begin() {
+        workCount += 1
+        if workCount == 1 { setPaused(true) }
+    }
+
+    func end() {
+        workCount -= 1
+        if workCount == 0 { setPaused(false) }
+    }
+}
+
 @MainActor
 final class ScanUploadStore: ObservableObject {
     @Published private(set) var uploadingArchiveURL: URL?
     @Published private(set) var notice: ScanUploadNotice?
 
     private let client: ScanUploading
+    private let autoLockPause: AutoLockPause?
 
-    init(client: ScanUploading) {
+    init(client: ScanUploading, autoLockPause: AutoLockPause? = nil) {
         self.client = client
+        self.autoLockPause = autoLockPause
     }
 
     var isUploading: Bool {
@@ -51,8 +74,10 @@ final class ScanUploadStore: ObservableObject {
 
         uploadingArchiveURL = archiveURL
         notice = nil
+        autoLockPause?.begin()
         defer {
             uploadingArchiveURL = nil
+            autoLockPause?.end()
         }
 
         do {

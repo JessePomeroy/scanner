@@ -13,7 +13,7 @@ This is the flow the README describes; the page at `/` is a client of it.
 | --- | --- |
 | `POST /scans?run_reconstruction=true&object_preset=preview` | Upload an Object scan. `detail` is the slower preset. Add `export_style=retro` and optionally `retro_triangles=500\|1000\|2000` for a low-poly copy. |
 | `GET /scans/summary?limit=50` | The short list the web page polls: id, status, stage, photo count and creation time. Send back its `ETag` in `If-None-Match` to get an empty `304` while nothing changed. |
-| `POST /uploads?size=BYTES&...` and the four requests under [Resumable uploads](#resumable-uploads) | The same upload in a form that survives a dropped connection. The page uses this; the phone app uses `POST /scans`. |
+| `POST /uploads?size=BYTES&...` and the four requests under [Resumable uploads](#resumable-uploads) | The same upload in a form that survives a dropped connection. The page and the phone app use this; the phone app falls back to `POST /scans` if the answers are of no use to it. |
 | `GET /scans/{id}` | Job record. A job that needs its box is `processing` at stage `awaiting_box`. |
 | `GET /scans/{id}/photos` | Frame ids and sizes of the capture photos. |
 | `GET /scans/{id}/photos/{frame_id}?max_size=1280` | A reduced JPEG of one photo for drawing the box. |
