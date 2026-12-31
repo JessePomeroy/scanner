@@ -753,12 +753,15 @@ def get_scan_photo(
 def get_scan_thumbnail(
     scan_id: str,
     max_size: int = Query(256, ge=64, le=1024),
+    accept: Annotated[str | None, Header()] = None,
 ) -> Response:
     """A small picture of the scan: the finished model, else its first photo."""
     from PIL import Image
 
     scan_root = _stored_scan_root(scan_id, get_scan_status(scan_id))
-    candidates = [(scan_root / "exports/model", "preview.png", "PNG")]
+    # The model's picture is transparent, which WebP keeps in far fewer bytes than PNG.
+    formats = ("WEBP", "PNG") if "image/webp" in (accept or "") else ("PNG",)
+    candidates = [(scan_root / "exports/model", "preview.png", image_format) for image_format in formats]
     try:
         frames = load_scan_metadata(scan_root / "metadata").frames
     except Exception:
@@ -774,16 +777,16 @@ def get_scan_thumbnail(
         try:
             with Image.open(path) as image:
                 image.draft("RGB", (max_size, max_size))
-                reduced = image.convert("RGBA" if image_format == "PNG" else "RGB")
+                reduced = image.convert("RGB" if image_format == "JPEG" else "RGBA")
                 reduced.thumbnail((max_size, max_size))
                 buffer = BytesIO()
-                reduced.save(buffer, image_format, **({"quality": 80} if image_format == "JPEG" else {}))
+                reduced.save(buffer, image_format, **{"JPEG": {"quality": 80}, "WEBP": {"quality": 90}}.get(image_format, {}))
         except Exception:
             continue
         return Response(
             buffer.getvalue(),
             media_type=f"image/{image_format.lower()}",
-            headers={"Cache-Control": "private, max-age=60"},
+            headers={"Cache-Control": "private, max-age=60", "Vary": "Accept"},
         )
     raise HTTPException(status_code=404, detail="No picture is available for this scan.")
 
