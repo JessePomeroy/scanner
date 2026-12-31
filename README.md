@@ -24,6 +24,8 @@ new one waits and starts by itself.
 
 The page is at `http://<workstation address>:8000`. It also accepts a scan ZIP
 directly: choose it or drop it on the page from any computer on the network.
+You can draw the box while the ZIP is still being sent; keep the page open until
+the upload is done.
 
 On the box screen you can choose **Detailed** (about 12 minutes, roughly two and
 a half times the triangles) and **Also make a retro low-poly version** (a separate
