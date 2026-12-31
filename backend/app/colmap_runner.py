@@ -39,7 +39,7 @@ MAPPING_ENVIRONMENT = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
 MAPPING_REFINE_GROWTH = 2.0
 # An Object scan's 4,096 details per photo leave a Scene with a quarter fewer 3D points
 # than before, so keep COLMAP's own limit. Matching so many is slow, but 20 likely
-# partners per photo already place the cameras as well as comparing every pair.
+# partners per photo place the cameras about as well as comparing every pair.
 _SCENE_FEATURES_PER_PHOTO = 8192
 _SCENE_MATCHING_CANDIDATES = 20
 
