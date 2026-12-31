@@ -1,21 +1,27 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.mask_generator import (  # noqa: E402
+    MaskGenerationError,
     PolygonInterpolationMaskGenerator,
+    _widen,
+    _write_mask,
     generate_mask_proposals,
 )
+from app.mask_authoring import MaskAuthoringPoint, MaskAuthoringRegion  # noqa: E402
 from app.scan_metadata import FrameMetadata  # noqa: E402
 
 
@@ -170,6 +176,48 @@ class MaskGeneratorTests(unittest.TestCase):
         self.assertEqual(len(report["review_masks"]), 5)
         self.assertGreater(result.frames[2].safety_dilation_pixels, 0)
         self.assertTrue(review_exists)
+
+    def test_safety_margin_matches_pillows_maximum_filter(self) -> None:
+        # Shapes touch the edges, and some photos are smaller than the window.
+        for size in ((60, 40), (41, 97), (7, 90), (5, 3), (1, 1)):
+            width, height = size
+            image = Image.new("L", size)
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((0, height // 2, width // 5, height // 2), fill=255)
+            draw.point([(width - 1, 0), (width // 2, height - 1)], fill=90)
+            for pixels in (2, 7, 30, 32):
+                with self.subTest(size=size, pixels=pixels):
+                    expected = np.asarray(image.filter(ImageFilter.MaxFilter(2 * pixels + 1)))
+                    np.testing.assert_array_equal(_widen(np.asarray(image), pixels), expected)
+
+    def test_mask_measurements_match_its_kept_pixels(self) -> None:
+        region = MaskAuthoringRegion("keep", tuple(
+            MaskAuthoringPoint(x, y) for x, y in ((0.1, 0.2), (0.6, 0.0), (0.9, 0.7))
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mask.png"
+            for regions in ((region,), ()):
+                fraction, centroid, _ = _write_mask(path, regions, (240, 317))
+                with Image.open(path) as mask:
+                    rows, columns = np.nonzero(np.asarray(mask))
+                self.assertEqual(fraction, columns.size / (240 * 317))
+                self.assertEqual(centroid, (
+                    (columns.mean() + 0.5) / 240, (rows.mean() + 0.5) / 317,
+                ) if columns.size else None)
+
+    def test_failed_mask_reports_the_first_photo_and_leaves_nothing_behind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frames = list(self._frames(root, count=9))
+            for index in (3, 6):
+                frames[index] = replace(frames[index], resolution=(0, index))
+            self._write_plan(root, frames, anchors=(0, 8))
+
+            with self.assertRaisesRegex(MaskGenerationError, r"unsafe: \(0, 3\)"):
+                generate_mask_proposals(root, tuple(frames))
+
+            self.assertEqual(list((root / "masks").iterdir()), [])
+            self.assertFalse((root / "metadata" / "mask_generation.json").exists())
 
     def test_single_anchor_propagates_both_directions_at_low_confidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
