@@ -66,6 +66,15 @@ class FeatureFallbackTests(unittest.TestCase):
         with patch.object(object_pipeline.subprocess, "run", side_effect=native):
             object_pipeline.reconstruct_object(validate_and_report_scan(self.root), "preview")
 
+    def intake(self, from_small_copies):
+        """Count the aligned photos: this many, or this error, from small copies and enough from full-size photos."""
+        def count(*args, **options):
+            aligned = from_small_copies if self.extractions[-1][0] == "small" else 99
+            if isinstance(aligned, Exception):
+                raise aligned
+            return {"registered_image_count": aligned}
+        return count
+
     def small_copies(self):
         return list(self.root.glob(f"{SMALL_COPIES_PREFIX}*"))
 
@@ -104,8 +113,7 @@ class FeatureFallbackTests(unittest.TestCase):
         for name, effect, reason in (
             ("prepare_colmap_sparse_execution", prepare, "MemoryError"),
             ("restore_colmap_photo_pixels", ValueError("Unexpected COLMAP camera model"), "camera model"),
-            ("record_colmap_intake", [ValueError("image intake mismatch"), None, {"registered_image_count": 99}],
-             "intake mismatch"),
+            ("record_colmap_intake", self.intake(ValueError("image intake mismatch")), "intake mismatch"),
         ):
             with self.subTest(name):
                 with patch.object(object_pipeline, name, side_effect=effect), self.assertRaises(CamerasFound):
@@ -123,8 +131,7 @@ class FeatureFallbackTests(unittest.TestCase):
                     self.find_cameras(later=fail_first(step))
                 self.assert_started_over(reason)
             self.reset()
-        too_few, enough = {"registered_image_count": 2}, {"registered_image_count": 99}
-        with patch.object(object_pipeline, "record_colmap_intake", side_effect=[None, too_few, None, enough]), \
+        with patch.object(object_pipeline, "record_colmap_intake", side_effect=self.intake(2)), \
                 self.assertRaises(CamerasFound):
             self.find_cameras()
         self.assert_started_over("Too few photos aligned")
