@@ -1,0 +1,157 @@
+diff --git a/libs/MVS/Mesh.cpp b/libs/MVS/Mesh.cpp
+index 95ea025..bed260a 100644
+--- a/libs/MVS/Mesh.cpp
++++ b/libs/MVS/Mesh.cpp
+@@ -732,6 +732,76 @@ class Edge   : public vcg::Edge<  UsedTypes, vcg::edge::VertexRef, vcg::edge::Ma
+ 
+ class Mesh : public vcg::tri::TriMesh< std::vector<Vertex>, std::vector<Face>, std::vector<Edge> > {};
+ 
++// Same links as vcg::tri::UpdateTopology<Mesh>::FaceFace(), which sorts all edges of the mesh:
++// collecting the edges of each vertex instead takes linear time.
++// When more than two faces share an edge, the links depend on how that sort orders equal edges,
++// so leave those meshes to it.
++static void UpdateFaceFace(Mesh& mesh)
++{
++	if (mesh.fn == 0)
++		return;
++	struct HalfEdge {
++		uint32_t vertex; // the vertex with the larger index
++		uint32_t face;
++		int edge; // index in the face
++		inline bool operator<(const HalfEdge& e) const { return vertex < e.vertex; }
++	};
++	const Vertex* const verts = mesh.vert.data();
++	const int_t numVerts((int_t)mesh.vert.size());
++	const uint32_t numFaces((uint32_t)mesh.face.size());
++	const auto EdgeVerts = [&](const Face& face, int j) {
++		const uint32_t a((uint32_t)(face.cV(j)-verts)), b((uint32_t)(face.cV((j+1)%3)-verts));
++		return a < b ? std::make_pair(a, b) : std::make_pair(b, a);
++	};
++	// list the edges by the vertex with the smaller index
++	std::vector<size_t> begins(numVerts+1, 0);
++	for (const Face& face: mesh.face)
++		if (!face.IsD())
++			for (int j=0; j<3; ++j)
++				++begins[EdgeVerts(face, j).first];
++	size_t total(0);
++	for (size_t& begin: begins) {
++		const size_t count(begin);
++		begin = total;
++		total += count;
++	}
++	std::vector<HalfEdge> edges(total);
++	std::vector<size_t> ends(begins.begin(), begins.end()-1);
++	for (uint32_t f=0; f<numFaces; ++f) {
++		const Face& face = mesh.face[f];
++		if (face.IsD())
++			continue;
++		for (int j=0; j<3; ++j) {
++			const std::pair<uint32_t,uint32_t> v(EdgeVerts(face, j));
++			edges[ends[v.first]++] = HalfEdge{v.second, f, j};
++		}
++	}
++	// link the faces sharing an edge; a face with no neighbor there links to itself
++	bool bManifold(true);
++	#ifdef MESH_USE_OPENMP
++	#pragma omp parallel for schedule(static) reduction(&&:bManifold)
++	#endif
++	for (int_t v=0; v<numVerts; ++v) {
++		const auto begin(edges.begin()+begins[v]), end(edges.begin()+begins[v+1]);
++		std::sort(begin, end);
++		for (auto e=begin; e!=end; ) {
++			auto next(e+1);
++			while (next != end && next->vertex == e->vertex)
++				++next;
++			if (next-e > 2)
++				bManifold = false;
++			const HalfEdge& other = *(next-1);
++			mesh.face[e->face].FFp(e->edge) = &mesh.face[other.face];
++			mesh.face[e->face].FFi(e->edge) = other.edge;
++			mesh.face[other.face].FFp(other.edge) = &mesh.face[e->face];
++			mesh.face[other.face].FFi(other.edge) = e->edge;
++			e = next;
++		}
++	}
++	if (!bManifold)
++		vcg::tri::UpdateTopology<Mesh>::FaceFace(mesh);
++}
++
+ // decimation helper classes
+ typedef	vcg::SimpleTempData< Mesh::VertContainer, vcg::math::Quadric<double> > QuadricTemp;
+ 
+@@ -851,7 +921,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 		DEBUG_ULTIMATE("Removed %d duplicate faces", nDuplicateFaces);
+ 		const int nUnreferencedVertices = vcg::tri::Clean<CLEAN::Mesh>::RemoveUnreferencedVertex(mesh);
+ 		DEBUG_ULTIMATE("Removed %d unreferenced vertices", nUnreferencedVertices);
+-		vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++		CLEAN::UpdateFaceFace(mesh);
+ 		const int nNonManifoldFaces = vcg::tri::Clean<CLEAN::Mesh>::RemoveNonManifoldFace(mesh);
+ 		DEBUG_ULTIMATE("Removed %d non-manifold faces", nNonManifoldFaces);
+ 		const int nDegenerateVertices = vcg::tri::Clean<CLEAN::Mesh>::RemoveDegenerateVertex(mesh);
+@@ -864,7 +934,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 		vcg::tri::Allocator<CLEAN::Mesh>::CompactFaceVector(mesh);
+ 		vcg::tri::Allocator<CLEAN::Mesh>::CompactVertexVector(mesh);
+ 		for (int i=0; i<10; ++i) {
+-			vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++			CLEAN::UpdateFaceFace(mesh);
+ 			vcg::tri::UpdateTopology<CLEAN::Mesh>::VertexFace(mesh);
+ 			const int nSplitNonManifoldVertices = vcg::tri::Clean<CLEAN::Mesh>::SplitNonManifoldVertex(mesh, 0.1f);
+ 			DEBUG_ULTIMATE("Split %d non-manifold vertices", nSplitNonManifoldVertices);
+@@ -877,11 +947,11 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 		vcg::tri::Allocator<CLEAN::Mesh>::CompactFaceVector(mesh);
+ 		vcg::tri::Allocator<CLEAN::Mesh>::CompactVertexVector(mesh);
+ 		#endif
+-		vcg::tri::UpdateTopology<CLEAN::Mesh>::AllocateEdge(mesh);
+ 	}
+ 
+ 	// remove spurious components
+ 	if (fSpurious > 0) {
++		vcg::tri::UpdateTopology<CLEAN::Mesh>::AllocateEdge(mesh);
+ 		FloatArr edgeLens(0, mesh.EN());
+ 		for (CLEAN::Mesh::EdgeType& edge: mesh.edge) {
+ 			const CLEAN::Vertex::CoordType& P1(edge.V(1)->P());
+@@ -897,7 +967,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 		DEBUG_ULTIMATE("Removed %d faces with edges longer than %f", numLongFaces, thLongEdge);
+ 		// remove isolated components
+ 		const float thLongSize(SQRT(edgeLens.GetNth(edgeLens.size()*55/100))*fSpurious);
+-		vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++		CLEAN::UpdateFaceFace(mesh);
+ 		const std::pair<int, int> delInfo(vcg::tri::Clean<CLEAN::Mesh>::RemoveSmallConnectedComponentsDiameter(mesh, thLongSize));
+ 		DEBUG_ULTIMATE("Removed %d connected components out of %d", delInfo.second, delInfo.first);
+ 	}
+@@ -908,7 +978,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 		vcg::tri::RequireVFAdjacency(mesh);
+ 		while (true) {
+ 			if (fSpurious <= 0 || nTotalSpikes != 0)
+-				vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++				CLEAN::UpdateFaceFace(mesh);
+ 			vcg::tri::UpdateTopology<CLEAN::Mesh>::VertexFace(mesh);
+ 			int nSpikes(0);
+ 			for (CLEAN::Mesh::VertexIterator vi=mesh.vert.begin(); vi!=mesh.vert.end(); ++vi) {
+@@ -947,7 +1017,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 	// close holes
+ 	if (nCloseHoles > 0) {
+ 		if (fSpurious <= 0 && !bRemoveSpikes)
+-			vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++			CLEAN::UpdateFaceFace(mesh);
+ 		vcg::tri::UpdateNormal<CLEAN::Mesh>::PerFaceNormalized(mesh);
+ 		vcg::tri::UpdateNormal<CLEAN::Mesh>::PerVertexAngleWeighted(mesh);
+ 		ASSERT(vcg::tri::Clean<CLEAN::Mesh>::CountNonManifoldEdgeFF(mesh) == 0);
+@@ -965,7 +1035,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 	// smooth mesh
+ 	if (nSmooth > 0) {
+ 		if (fSpurious <= 0 && !bRemoveSpikes && nCloseHoles <= 0)
+-			vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++			CLEAN::UpdateFaceFace(mesh);
+ 		vcg::tri::UpdateFlags<CLEAN::Mesh>::FaceBorderFromFF(mesh);
+ 		#if 1
+ 		vcg::tri::Smooth<CLEAN::Mesh>::VertexCoordLaplacian(mesh, (int)nSmooth, false, false);
+@@ -1003,7 +1073,7 @@ void Mesh::Clean(float fDecimate, float fSpurious, bool bRemoveSpikes, unsigned
+ 		DEBUG_ULTIMATE("Removed %d non-manifold faces", nNonManifoldFaces);
+ 		#if 0 // not working
+ 		vcg::tri::Allocator<CLEAN::Mesh>::CompactEveryVector(mesh);
+-		vcg::tri::UpdateTopology<CLEAN::Mesh>::FaceFace(mesh);
++		CLEAN::UpdateFaceFace(mesh);
+ 		vcg::tri::UpdateTopology<CLEAN::Mesh>::VertexFace(mesh);
+ 		const int nSplitNonManifoldVertices = vcg::tri::Clean<CLEAN::Mesh>::SplitNonManifoldVertex(mesh, 0.1f);
+ 		DEBUG_ULTIMATE("Split %d non-manifold vertices", nSplitNonManifoldVertices);

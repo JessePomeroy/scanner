@@ -167,6 +167,9 @@ The script applies these OpenMVS patches from `scripts/toolchain`:
 - `openmvs-2.4.0-photo-choice.patch` speeds up how `TextureMesh` rates and picks a
   photo for each face: photos are rated side by side, and settled choices are not
   computed again. It builds on the fast-coloring patch and gives the same choices.
+- `openmvs-2.4.0-mesh-cleaning.patch` makes `ReconstructMesh` find neighboring
+  faces without sorting every edge of the mesh, each of the many times it cleans
+  the surface. The result is the same file.
 
 Do not install neural packages into CachyOS's system Python, and do not
 unattendedly install changing AUR recipes. The current Arch CUDA package can be
