@@ -1,10 +1,22 @@
 import SwiftUI
 import UIKit
 
+struct MaskReviewSample {
+    let download: DownloadedReconstructionArtifact
+    /// Decoded once while loading. Nil when the file is not a readable image.
+    let image: UIImage?
+
+    init(download: DownloadedReconstructionArtifact) async {
+        self.download = download
+        let stored = UIImage(contentsOfFile: download.fileURL.path)
+        image = await stored?.byPreparingForDisplay() ?? stored
+    }
+}
+
 @MainActor
 final class MaskReviewStore: ObservableObject {
     @Published private(set) var report: MaskReviewReport?
-    @Published private(set) var samples: [DownloadedReconstructionArtifact] = []
+    @Published private(set) var samples: [MaskReviewSample] = []
     @Published private(set) var isLoading = false
     @Published private(set) var isDeciding = false
     @Published private(set) var errorMessage: String?
@@ -56,22 +68,28 @@ final class MaskReviewStore: ObservableObject {
                   Set(sampleArtifacts.map(\.filename)) == expectedNames else {
                 throw MaskReviewClientError.invalidPayload
             }
+            // Each photo is decoded while the next one downloads.
+            var decoding: [Task<MaskReviewSample, Never>] = []
             for artifact in sampleArtifacts {
                 try Task.checkCancellation()
-                downloaded.append(
-                    try await artifactClient.downloadArtifact(
-                        artifact,
-                        scanID: scanID,
-                        baseURL: baseURL
-                    )
+                let download = try await artifactClient.downloadArtifact(
+                    artifact,
+                    scanID: scanID,
+                    baseURL: baseURL
                 )
+                downloaded.append(download)
+                decoding.append(Task { await MaskReviewSample(download: download) })
+            }
+            var loadedSamples: [MaskReviewSample] = []
+            for sample in decoding {
+                loadedSamples.append(await sample.value)
             }
             guard !Task.isCancelled, sequence == loadSequence else {
                 await discard(downloaded)
                 return
             }
             report = loadedReport
-            samples = downloaded
+            samples = loadedSamples
             if loadedReport.state == .approved {
                 approved = true
                 decisionMessage = "These masks were already approved. Confirm the 3D region and continue reconstruction."
@@ -106,7 +124,7 @@ final class MaskReviewStore: ObservableObject {
     func deactivate() async {
         loadSequence += 1
         isLoading = false
-        let downloads = samples
+        let downloads = samples.map(\.download)
         samples = []
         await discard(downloads)
     }
@@ -264,7 +282,7 @@ struct MaskReviewView: View {
     private var samples: some View {
         VStack(spacing: 10) {
             TabView(selection: $selectedSample) {
-                ForEach(Array(store.samples.enumerated()), id: \.element.artifact.id) { index, sample in
+                ForEach(Array(store.samples.enumerated()), id: \.element.download.artifact.id) { index, sample in
                     maskImage(sample)
                         .tag(index)
                 }
@@ -279,15 +297,15 @@ struct MaskReviewView: View {
     }
 
     @ViewBuilder
-    private func maskImage(_ sample: DownloadedReconstructionArtifact) -> some View {
-        if let image = UIImage(contentsOfFile: sample.fileURL.path) {
+    private func maskImage(_ sample: MaskReviewSample) -> some View {
+        if let image = sample.image {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
                 .frame(maxWidth: .infinity, maxHeight: 350)
                 .background(.black)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
-                .accessibilityLabel("Mask review sample \(sample.artifact.displayName)")
+                .accessibilityLabel("Mask review sample \(sample.download.artifact.displayName)")
         } else {
             ContentUnavailableView("Invalid Sample", systemImage: "photo.badge.exclamationmark")
         }

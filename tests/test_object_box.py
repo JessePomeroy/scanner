@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from threading import Event, Thread
@@ -35,7 +36,7 @@ from app.object_box import (
 )
 from app.scan_metadata import load_scan_metadata
 from app.scan_package import validate_and_report_scan
-from heavy_work_fixture import finish_object_jobs, isolated_heavy_work
+from heavy_work_fixture import PATIENCE_SECONDS, finish_object_jobs, isolated_heavy_work
 from test_sam2_generator import single_box_scan
 
 
@@ -243,7 +244,8 @@ class ObjectBoxAPITests(unittest.TestCase):
         self.jobs = JobStore(self.root / "jobs")
         self.enterContext(patch.object(main, "jobs", self.jobs))
         self.enterContext(patch.object(main, "ADMISSION_POLL_SECONDS", 0))
-        self.enterContext(patch.object(main, "job_line", JobLine()))
+        self.enterContext(patch.object(
+            main, "job_line", JobLine(lambda order: self.jobs.save_line(order))))
 
     def archive(self, scan_id="phone-job", **options):
         source = self.root / f"source-{scan_id}/capture"
@@ -272,7 +274,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         """Do what the server does after its reply, then wait for the job's own thread."""
         task, = background.tasks
         thread = task.func(*task.args)
-        thread.join(20)
+        thread.join(PATIENCE_SECONDS)
         self.assertFalse(thread.is_alive())
 
     def test_upload_without_a_box_pauses_without_taking_the_heavy_work_admission(self):
@@ -500,11 +502,13 @@ class ObjectBoxAPITests(unittest.TestCase):
             self.paused(scan_id)
             self.start(scan_id)
             checkpoint = self.main.PROCESSING_DIR / scan_id / "capture/metadata/object_box_checkpoint.json"
-            os.utime(checkpoint, ns=(index + 1, index + 1))
+            # The clock steps back before every box, so no file time gives the order.
+            os.utime(checkpoint, ns=(count - index, count - index))
+            self.main.job_line.join(scan_id)
         return ids
 
     def run_line(self, ids, **patches):
-        """Run queued jobs, last submitted first, behind a held admission; return the start order."""
+        """Run queued jobs, last thread first, behind a held admission; return the start order."""
         order = []
         values = {"ADMISSION_POLL_SECONDS": 60, **patches}
         with patch.multiple(self.main, **values), patch.object(
@@ -521,13 +525,13 @@ class ObjectBoxAPITests(unittest.TestCase):
             yield order
             held.close()
             for thread in threads:
-                thread.join(20)
+                thread.join(PATIENCE_SECONDS)
                 self.assertFalse(thread.is_alive())
         self.assertEqual(self.main.job_line._waiting, [])
         yield order
 
     def wait_for(self, condition):
-        deadline = monotonic() + 20
+        deadline = monotonic() + PATIENCE_SECONDS
         while not condition():
             self.assertLess(monotonic(), deadline)
             sleep(0.005)
@@ -575,7 +579,7 @@ class ObjectBoxAPITests(unittest.TestCase):
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(20)
+                thread.join(PATIENCE_SECONDS)
                 self.assertFalse(thread.is_alive())
             held.close()
         self.assertEqual(self.main.job_line._waiting, [])
@@ -602,25 +606,226 @@ class ObjectBoxAPITests(unittest.TestCase):
             self.assertEqual(order, [])
             os.close(descriptor)
             for thread in threads:
-                thread.join(20)
+                thread.join(PATIENCE_SECONDS)
                 self.assertFalse(thread.is_alive())
         self.assertEqual(order, ids)
 
     def test_restart_with_several_queued_jobs_keeps_their_order(self):
-        import asyncio
         ids = self.queue(5)
+        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 60):
+            self.assertEqual(self.restart_order(ids), ids)
+        self.assertEqual(self.main.job_line._waiting, [])
+
+    def restart_order(self, ids):
+        """Start the backend again and return the order the queued jobs ran in."""
+        import asyncio
         order = []
 
         async def restart():
             async with self.main.lifespan(self.main.app):
-                await asyncio.to_thread(self.wait_for, lambda: len(order) == len(ids))
+                await asyncio.to_thread(
+                    self.wait_for, lambda: len(order) == len(ids) and not self.main.job_line._waiting)
 
-        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 60), patch.object(
+        with patch.object(
             self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
         ):
             asyncio.run(restart())
-        self.assertEqual(order, ids)
+        return order
+
+    def test_without_a_saved_order_jobs_restart_by_the_time_of_their_box(self):
+        ids = self.queue(3)  # file times run backwards
+        for damage in (None, b"\0\0\0", b'{"order": 1}'):
+            with self.subTest(damage=damage):
+                saved = self.jobs.jobs_dir / "waiting-order"
+                saved.unlink() if damage is None else saved.write_bytes(damage)
+                self.assertEqual(self.restart_order(ids), ids[::-1])
+
+    def test_order_that_cannot_be_saved_does_not_stop_the_job(self):
+        self.paused()
+        self.start()
+        with patch.object(self.jobs, "save_line", side_effect=OSError("disk full")), \
+                patch.object(self.main, "reconstruct_object", return_value={}), self.assertLogs("uvicorn.error"):
+            self.main.run_object_job("phone-job", ObjectBoxOptions())
+        self.assertEqual(self.jobs.read("phone-job").status, "complete")
+
+    def test_front_job_deleted_or_failed_by_hand_while_waiting_does_not_block_the_line(self):
+        ids = self.queue(4)
+        with patch("threading.excepthook"), \
+                patch.object(self.main, "reconstruct_object", return_value={}) as reconstruct:
+            held = self.main.reserve_heavy_work("previous model")
+            for scan_id in ids:
+                self.main.start_object_job(scan_id, ObjectBoxOptions())
+            self.wait_for(lambda: all((self.jobs.read(scan_id).message or "").startswith("Waiting")
+                                      for scan_id in ids))
+            shutil.rmtree(self.main.PROCESSING_DIR / ids[0])
+            self.jobs.delete(ids[0])
+            self.jobs.update(ids[1], status="failed", message="Cancelled.")
+            held.close()
+            finish_object_jobs()
+        self.assertEqual([call.args[0].scan_root.parent.name for call in reconstruct.call_args_list], ids[2:])
+        self.assertEqual([self.jobs.read(scan_id).status for scan_id in ids[1:]],
+                         ["failed", "complete", "complete"])
         self.assertEqual(self.main.job_line._waiting, [])
+
+    def test_full_disk_while_waiting_does_not_cost_the_job_its_place(self):
+        ids = self.queue(1)
+        update, failures = self.jobs.update, []
+
+        def full_disk_once(scan_id, **values):
+            if not failures:
+                failures.append(values["message"])
+                raise OSError("No space left on device")
+            return update(scan_id, **values)
+
+        with patch.object(self.jobs, "update", side_effect=full_disk_once):
+            line = self.run_line(ids, ADMISSION_POLL_SECONDS=0.01)
+            next(line)
+            self.assertEqual(next(line), ids)
+        self.assertTrue(failures[0].startswith("Waiting to start"))
+
+    def test_job_started_twice_runs_once(self):
+        ids = self.queue(2)
+        with patch("threading.excepthook"), \
+                patch.object(self.main, "reconstruct_object", return_value={}) as reconstruct:
+            held = self.main.reserve_heavy_work("previous model")
+            for scan_id in (ids[0], *ids):
+                self.main.start_object_job(scan_id, ObjectBoxOptions())
+            held.close()
+            finish_object_jobs()
+        self.assertEqual(reconstruct.call_count, 2)
+        self.assertEqual([self.jobs.read(scan_id).status for scan_id in ids], ["complete"] * 2)
+
+    def test_job_that_gets_no_thread_does_not_hold_up_the_line(self):
+        self.paused()
+        with patch.object(self.main, "Thread") as thread, self.assertRaises(RuntimeError):
+            thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+            self.main.start_object_job("phone-job", ObjectBoxOptions())
+        self.assertEqual(self.main.job_line._waiting, [])
+
+    def test_another_backend_waiting_for_the_computer_gets_the_next_turn(self):
+        ids = self.queue(4)
+        other, order, started = JobLine(), [], Event()
+        other.join("other")
+        held = self.main.reserve_heavy_work("previous model")
+        self.assertTrue(other.may_ask("other"))  # it was at the front before this line formed
+
+        def run(scan_id, options):
+            order.append(scan_id)
+
+        def other_backend():
+            while True:
+                try:
+                    reservation = reserve_heavy_work("other backend")
+                    break
+                except HeavyWorkBusy:
+                    started.set()
+                    sleep(0.05)  # its poll
+            other.admitted()
+            order.append("other")
+            reservation.close()
+            other.leave("other")
+
+        thread = Thread(target=other_backend, daemon=True)
+        thread.start()
+        self.assertTrue(started.wait(PATIENCE_SECONDS))
+        with patch.object(self.main, "ADMISSION_POLL_SECONDS", 0.01), \
+                patch.object(self.main, "_run_object_job", side_effect=run):
+            for scan_id in ids:
+                self.main.start_object_job(scan_id, ObjectBoxOptions())
+            held.close()
+            finish_object_jobs()
+            thread.join(PATIENCE_SECONDS)
+        self.assertEqual(order, ["other", *ids])
+
+    def test_suspended_backend_waiting_for_the_computer_only_delays_the_line(self):
+        ids = self.queue(2)
+        other = JobLine()
+        other.join("other")
+        self.assertTrue(other.may_ask("other"))  # and then it never asks
+        self.addCleanup(other.leave, "other")
+        with patch("app.job_line.GIVE_WAY_SECONDS", 0.1):
+            line = self.run_line(ids, ADMISSION_POLL_SECONDS=0.01)
+            next(line)
+            self.assertEqual(next(line), ids)
+
+    def test_stopping_refuses_the_running_job_its_next_tool(self):
+        from app.heavy_work import native_kwargs
+        ids = self.queue(1)
+
+        def reconstruct(package, preset, **kwargs):
+            native_kwargs()
+            self.main.job_line.close()  # the stop signal; the current tool dies of it
+            native_kwargs()  # a fallback to a slower tool
+            self.fail("another tool was started while stopping")
+
+        with patch.object(self.main, "reconstruct_object", side_effect=reconstruct):
+            self.main.run_object_job(ids[0], ObjectBoxOptions())
+        self.assertIn("no further step", self.jobs.read(ids[0]).message)
+
+    def test_box_sent_while_stopping_goes_behind_the_jobs_already_waiting(self):
+        ids = self.queue(3)
+        self.main.job_line.close()
+        for scan_id in ids[:2]:
+            self.main.run_object_job(scan_id, ObjectBoxOptions())  # leaves without running
+        self.paused("late")
+        self.start("late")
+        self.main.run_object_job("late", ObjectBoxOptions())
+        self.assertEqual({self.jobs.read(scan_id).status for scan_id in [*ids, "late"]}, {"processing"})
+        self.assertEqual(self.restart_order([*ids, "late"]), [*ids, "late"])
+
+    def test_damaged_and_missing_records_do_not_lose_other_scans_at_start(self):
+        self.paused("done")
+        self.start("done")
+        with patch.object(self.main, "reconstruct_object", return_value={}):
+            self.main.run_object_job("done", ObjectBoxOptions())
+        self.paused("paused")
+        ids = self.queue(3)
+        dense = self.main.COMPLETED_DIR / "done/capture/dense"
+        dense.mkdir()
+        (dense / "fused.ply").write_bytes(b"ply")
+        newer = self.jobs.jobs_dir / "newer.json"
+        newer.write_text('{"scan_id": "newer", "status": "a later version"}')
+        for scan_id, damage in ((ids[0], b"\0" * 300), ("paused", b""), ("done", b'{"scan_id": "do')):
+            (self.jobs.jobs_dir / f"{scan_id}.json").write_bytes(damage)
+        self.jobs.delete(ids[1])
+        self.assertEqual(self.restart_order([ids[0], ids[2]]), [ids[0], ids[2]])
+        self.assertEqual(self.jobs.read("paused").stage, "awaiting_box")
+        self.assertEqual(self.jobs.read("done").status, "complete", self.jobs.read("done").message)
+        self.assertEqual((self.jobs.jobs_dir / "done.json.damaged").read_bytes(), b'{"scan_id": "do')
+        self.assertTrue((self.main.PROCESSING_DIR / ids[1]).is_dir())
+        self.assertIn("a later version", newer.read_text())
+
+    def test_second_backend_on_the_same_folder_does_not_touch_the_first_ones_jobs(self):
+        import asyncio
+        self.paused("running")
+        self.jobs.update("running", status="processing", stage="reconstructing")
+        first = JobStore(self.jobs.jobs_dir)
+        first.claim_folder()
+
+        async def serve():
+            async with self.main.lifespan(self.main.app):
+                pass
+
+        with self.assertRaisesRegex(RuntimeError, "already using"):
+            asyncio.run(serve())
+        self.assertEqual(self.jobs.read("running").status, "processing")
+        self.assertTrue((self.main.PROCESSING_DIR / "running").is_dir())
+        first.release_folder()  # As the kernel does when a backend is killed.
+        asyncio.run(serve())
+        self.assertEqual(self.jobs.read("running").status, "failed")
+
+    def test_scan_that_cannot_be_recovered_does_not_keep_the_backend_from_starting(self):
+        ids = self.queue(2)
+        self.jobs.create("stuck")
+        self.jobs.update("stuck", status="processing", stage="validating")
+        (self.main.PROCESSING_DIR / "stuck").mkdir()
+        with patch("app.job_recovery.shutil.move", side_effect=PermissionError("not permitted")), \
+                self.assertLogs("uvicorn.error"):
+            self.assertEqual(self.restart_order(ids), ids)
+        job = self.jobs.read("stuck")
+        self.assertEqual(job.status, "failed")
+        self.assertIn("not permitted", job.message)
+        self.assertTrue((self.main.PROCESSING_DIR / "stuck").is_dir())
 
     def test_waiting_jobs_leave_the_request_threads_free(self):
         import asyncio
@@ -643,7 +848,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         with patch.object(
             self.main, "_run_object_job", side_effect=lambda scan_id, options: order.append(scan_id)
         ):
-            job = asyncio.run(asyncio.wait_for(serve(), 10))
+            job = asyncio.run(asyncio.wait_for(serve(), PATIENCE_SECONDS))
             self.assertEqual((job.status, order), ("processing", []))
             self.wait_for(lambda: len(self.main.job_line._waiting) == 4)
             ahead.close()
@@ -660,12 +865,12 @@ class ObjectBoxAPITests(unittest.TestCase):
         def running(scan_id, options):
             order.append(scan_id)
             started.set()
-            killed.wait(20)  # the native tool, ended by the same signal
+            killed.wait(PATIENCE_SECONDS)  # the native tool, ended by the same signal
             order.append("ended")
 
         async def serve():
             async with self.main.lifespan(self.main.app):
-                await asyncio.to_thread(started.wait, 20)
+                await asyncio.to_thread(started.wait, PATIENCE_SECONDS)
                 os.kill(os.getpid(), signal.SIGTERM)
                 await asyncio.sleep(0)
                 killed.set()
@@ -678,7 +883,7 @@ class ObjectBoxAPITests(unittest.TestCase):
         signal.signal(signal.SIGTERM, lambda number, frame: server.append(number))
         with patch.object(self.main, "_run_object_job", side_effect=running):
             asyncio.run(serve())
-            self.wait_for(lambda: not self.main.job_line._waiting)
+            finish_object_jobs()
         self.assertEqual(server, [signal.SIGTERM])
         self.assertEqual(order, [ids[0], "ended"])
         self.assertIn(ids[1], self.main.queued_object_jobs())
@@ -691,7 +896,7 @@ class ObjectBoxAPITests(unittest.TestCase):
                 self.assertTrue(self.main.job_line.running.acquire(blocking=False))
 
         with patch.object(self.main, "STOP_GRACE_SECONDS", 0.1):
-            asyncio.run(asyncio.wait_for(serve(), 10))
+            asyncio.run(asyncio.wait_for(serve(), PATIENCE_SECONDS))
         self.main.job_line.running.release()
 
     def test_job_queued_behind_another_resumes_after_a_backend_restart(self):

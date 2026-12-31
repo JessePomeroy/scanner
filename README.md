@@ -24,6 +24,8 @@ new one waits and starts by itself.
 
 The page is at `http://<workstation address>:8000`. It also accepts a scan ZIP
 directly: choose it or drop it on the page from any computer on the network.
+You can draw the box while the ZIP is still being sent; keep the page open until
+the upload is done.
 
 On the box screen you can choose **Detailed** (about 12 minutes, roughly two and
 a half times the triangles) and **Also make a retro low-poly version** (a separate
@@ -108,7 +110,7 @@ roughly 15 to 30 minutes to reach the phone, and there is no live debugger.
 
 ## Settings
 
-The service unit in `deploy/systemd/` sets the first three. To change any of
+The service unit in `deploy/systemd/` sets the first four. To change any of
 them, edit the unit there and run `scripts/install_services.sh` again.
 
 | Variable | Meaning | Value |
@@ -116,6 +118,7 @@ them, edit the unit there and run `scripts/install_services.sh` again.
 | `SCANNER_SCANS_DIR` | Uploads, working files and job records | `backend/scans` |
 | `SCANNER_LIBRARY_DIR` | Where finished models are copied; unset means no copy | `~/ScannerModels` |
 | `SCANNER_OBJECT_UPLOADS` | `one_box` sends every Object upload through the box flow, including uploads from older phone builds | `one_box` |
+| `SCANNER_EARLY_START` | `on` starts on a scan while it waits for its box; unset does nothing before the box | `on` |
 | `SCANNER_COLMAP_DENSE_CLOUD` | `on` also computes COLMAP's own dense point cloud for Scene scans, which adds hours to a large scan | Not set |
 | `SCANNER_SAM2_PYTHON`, `SCANNER_SAM2_CHECKPOINT` | SAM2 interpreter and model file | Not set; the code defaults to `backend/.venv-sam2/bin/python` and `backend/models/sam2.1_hiera_small.pt` |
 

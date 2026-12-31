@@ -1,0 +1,26 @@
+diff --git a/libs/MVS/SceneDensify.cpp b/libs/MVS/SceneDensify.cpp
+index 4e4bcb4..0f03c38 100644
+--- a/libs/MVS/SceneDensify.cpp
++++ b/libs/MVS/SceneDensify.cpp
+@@ -1424,8 +1424,9 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+ 		totalNumImageNeighborsInCache += numImageNeighborsInCache;
+ 		totalNumImagesInCache += numImagesInCache;
+ 		// fuse depth-map
+-		cacheDMaps.UseImage(idxImage);
++		// protect the depth-map before loading it, or a nearly full cache drops it right away
+ 		cacheDMaps.SkipMemoryCheckIdxImage(idxImage);
++		cacheDMaps.UseImage(idxImage);
+ 		const DepthData& depthData(arrDepthData[idxImage]);
+ 		ASSERT(depthData.GetView().GetLocalID(scene.images) == idxImage);
+ 		ASSERT(!depthData.IsEmpty());
+@@ -1759,8 +1760,9 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
+ 		totalNumImagesInCache += numImagesInCache;
+ 		++numDMapsFused;
+ 		// fuse depth-map
+-		cacheDMaps.UseImage(idxImage);
++		// protect the depth-map before loading it, or a nearly full cache drops it right away
+ 		cacheDMaps.SkipMemoryCheckIdxImage(idxImage);
++		cacheDMaps.UseImage(idxImage);
+ 		const DepthData& depthData(arrDepthData[idxImage]);
+ 		ASSERT(depthData.GetView().GetLocalID(scene.images) == idxImage);
+ 		ASSERT(!depthData.IsEmpty());
