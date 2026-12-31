@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -140,7 +141,9 @@ async def lifespan(_: FastAPI):
     job_line.join(*queued)
     for scan_id, options in queued.items():
         start_object_job(scan_id, options)
+    cleaning = asyncio.create_task(uploads.keep_clean())
     yield
+    cleaning.cancel()
     job_line.close()
     await run_in_threadpool(end_running_tools)
     # Give the running job a moment to record how it ended or finish publishing.
